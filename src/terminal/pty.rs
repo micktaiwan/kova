@@ -295,6 +295,41 @@ pub fn typed_after(prev: u32, data: &[u8], paste: bool) -> u32 {
     }
 }
 
+/// Most bytes the reader applies in one batch (one write lock).
+const READ_BATCH: usize = 32 * 1024;
+
+/// Read once (the caller polled: data is there), then keep reading while
+/// more is already readable and `buf` has room, without waiting. Returns the
+/// bytes read and whether the stream ended after them. A PTY read returns
+/// whatever the kernel holds, often a kilobyte or less; output arriving fast
+/// used to take the terminal's write lock once per such read.
+fn read_batch(file: &mut std::fs::File, fd: std::os::fd::RawFd, buf: &mut [u8]) -> std::io::Result<(usize, bool)> {
+    let mut n = loop {
+        match file.read(buf) {
+            Ok(n) => break n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    if n == 0 {
+        return Ok((0, true));
+    }
+    while n < buf.len() {
+        let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        if unsafe { libc::poll(&mut pfd, 1, 0) } <= 0 || pfd.revents & libc::POLLIN == 0 {
+            break;
+        }
+        match file.read(&mut buf[n..]) {
+            Ok(0) => return Ok((n, true)),
+            Ok(m) => n += m,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            // What was read is applied; the error shows on the next read.
+            Err(_) => break,
+        }
+    }
+    Ok((n, false))
+}
+
 pub struct Pty {
     master_fd: OwnedFd,
     child_pid: u32,
@@ -452,7 +487,10 @@ impl Pty {
                 let raw_fd = file.as_raw_fd();
                 let mut parser = vte::Parser::new();
                 let mut handler = VteHandler::new(terminal, writer_fd);
-                let mut buf = [0u8; 4096];
+                // One read, then whatever else is already readable, up to
+                // READ_BATCH bytes: parsed and applied under one write lock
+                // instead of one lock per kernel read (`read_batch`).
+                let mut buf = vec![0u8; READ_BATCH];
                 let mut eof = false;
 
                 // Raw PTY capture for offline replay through the `drive()` test
@@ -521,9 +559,10 @@ impl Pty {
                     if rc == 0 {
                         continue; // timeout — re-check shutdown
                     }
-                    match file.read(&mut buf) {
-                        Ok(0) => { eof = true; break; }
-                        Ok(n) => {
+                    match read_batch(&mut file, raw_fd, &mut buf) {
+                        Ok((0, _)) => { eof = true; break; }
+                        Ok((n, ended)) => {
+                            eof = ended;
                             if !shell_ready.load(Ordering::Relaxed) {
                                 shell_ready.store(true, Ordering::Relaxed);
                                 // First byte from the shell = first prompt is ready.
@@ -550,6 +589,9 @@ impl Pty {
                             }
                             parser.advance(&mut handler, &buf[..n]);
                             handler.apply_ops();
+                            if eof {
+                                break;
+                            }
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                         Err(e) => { log::warn!("PTY read error: {}", e); eof = true; break; }
@@ -950,6 +992,32 @@ impl Drop for Pty {
 
 #[cfg(test)]
 mod tests {
+    /// Bytes already waiting are read in one batch, up to the buffer, and
+    /// the end of the stream is reported with the last bytes.
+    #[test]
+    fn a_batch_takes_everything_already_readable() {
+        use std::io::Write;
+        use std::os::fd::FromRawFd;
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let mut reader = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+        let mut writer = unsafe { std::fs::File::from_raw_fd(fds[1]) };
+        // Written in small pieces, as a program prints: several reads' worth.
+        for _ in 0..40 {
+            writer.write_all(&[b'x'; 500]).unwrap();
+        }
+        let mut buf = vec![0u8; super::READ_BATCH];
+        let (n, ended) = super::read_batch(&mut reader, fds[0], &mut buf).unwrap();
+        assert_eq!((n, ended), (20_000, false));
+        // More than the buffer holds: the rest waits for the next batch.
+        writer.write_all(&vec![b'y'; 40_000]).unwrap();
+        let (n, _) = super::read_batch(&mut reader, fds[0], &mut buf).unwrap();
+        assert_eq!(n, super::READ_BATCH);
+        drop(writer);
+        let (n, ended) = super::read_batch(&mut reader, fds[0], &mut buf).unwrap();
+        assert_eq!((n, ended), (40_000 - super::READ_BATCH, true));
+    }
+
     #[test]
     fn a_process_tree_holds_at_least_its_root() {
         let me = std::process::id() as i32;

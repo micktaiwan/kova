@@ -70,6 +70,44 @@ pub(crate) fn load(session_id: &str) -> Option<Raf> {
     parse(&json)
 }
 
+/// How many todos and ideas `session_id`'s list holds, as `load` would
+/// count them. Remembered per conversation with the file's modification time:
+/// Cmd+P asks for every pane each time it opens, and a `stat` is all an
+/// unchanged list costs then.
+pub(crate) fn counts(session_id: &str) -> (usize, usize) {
+    if !crate::claude_session::is_safe_session_id(session_id) {
+        return (0, 0);
+    }
+    let Some(home) = std::env::var_os("HOME") else { return (0, 0) };
+    counts_at(&std::path::Path::new(&home).join(".claude/raf").join(format!("{session_id}.json")))
+}
+
+/// `counts` for the list file at `path`, cached by path and modification time.
+fn counts_at(path: &std::path::Path) -> (usize, usize) {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::time::SystemTime;
+    static CACHE: parking_lot::Mutex<Option<HashMap<PathBuf, (Option<SystemTime>, (usize, usize))>>> =
+        parking_lot::Mutex::new(None);
+    let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    let mut cache = CACHE.lock();
+    let map = cache.get_or_insert_with(HashMap::new);
+    if let Some((seen, counts)) = map.get(path) {
+        if *seen == mtime {
+            return *counts;
+        }
+    }
+    let counts = match mtime {
+        Some(_) => std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|json| parse(&json))
+            .map_or((0, 0), |r| (r.todos.len(), r.ideas.len())),
+        None => (0, 0),
+    };
+    map.insert(path.to_path_buf(), (mtime, counts));
+    counts
+}
+
 /// Bidirectional formatting characters: embeddings and overrides
 /// (U+202A–U+202E), isolates (U+2066–U+2069) and the LRM/RLM marks
 /// (U+200E/U+200F). They are not `is_control`, yet one in a todo can flip the
@@ -199,6 +237,26 @@ mod tests {
         assert_eq!(load("../../etc/passwd"), None);
         assert_eq!(load("a/b"), None);
         assert_eq!(load(""), None);
+    }
+
+    #[test]
+    fn counts_follow_the_file_and_its_changes() {
+        let dir = std::env::temp_dir().join(format!("kova-raf-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.json");
+        assert_eq!(counts_at(&path), (0, 0), "no file, nothing to count");
+        let write = |json: &str, secs: u64| {
+            std::fs::write(&path, json).unwrap();
+            let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+            std::fs::File::options().write(true).open(&path).unwrap().set_modified(t).unwrap();
+        };
+        write(r#"{"items":[{"kind":"todo","text":"a"},{"kind":"idea","text":"b"}]}"#, 1_000);
+        assert_eq!(counts_at(&path), (1, 1));
+        write(r#"{"items":[{"kind":"todo","text":"a"},{"kind":"todo","text":"c"}]}"#, 2_000);
+        assert_eq!(counts_at(&path), (2, 0), "a newer file is read again");
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(counts_at(&path), (0, 0), "a removed list counts nothing");
+        let _ = std::fs::remove_dir(&dir);
     }
 
     #[test]

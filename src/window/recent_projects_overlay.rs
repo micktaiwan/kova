@@ -113,7 +113,7 @@ impl KovaView {
             .collect();
 
         *self.ivars().recent_projects.borrow_mut() = Some(RecentProjectsState::new(build_items(entries)));
-        self.mark_dirty();
+        self.request_frame();
     }
 
     /// Cmd+V while the overlay is open: the clipboard's first line goes into
@@ -126,7 +126,7 @@ impl KovaView {
         if let Some(state) = self.ivars().recent_projects.borrow_mut().as_mut() {
             state.insert_at_cursor(&pasted);
         }
-        self.mark_dirty();
+        self.request_frame();
     }
 
     /// Handle key events in the recent projects overlay.
@@ -136,7 +136,7 @@ impl KovaView {
         // Escape → close
         if keycode == 0x35 {
             *self.ivars().recent_projects.borrow_mut() = None;
-            self.mark_dirty();
+            self.request_frame();
             return;
         }
 
@@ -193,7 +193,7 @@ impl KovaView {
                     }
                 }
             }
-            self.mark_dirty();
+            self.request_frame();
             return;
         }
 
@@ -237,7 +237,7 @@ impl KovaView {
                 _ => {}
             }
         }
-        self.mark_dirty();
+        self.request_frame();
     }
 
     /// Restore a recent project as a new tab in this window.

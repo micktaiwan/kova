@@ -666,7 +666,7 @@ impl KovaView {
         // Escape → close
         if keycode == 0x35 {
             *self.ivars().send_to_window.borrow_mut() = None;
-            self.mark_dirty();
+            self.request_frame();
             return;
         }
 
@@ -712,7 +712,7 @@ impl KovaView {
                 _ => {}
             }
         }
-        self.mark_dirty();
+        self.request_frame();
     }
 
     /// Send the active tab to another window.
@@ -987,7 +987,7 @@ impl KovaView {
         // Escape → close
         if keycode == 0x35 {
             *self.ivars().merge_tab.borrow_mut() = None;
-            self.mark_dirty();
+            self.request_frame();
             return;
         }
 
@@ -1025,7 +1025,7 @@ impl KovaView {
                 _ => {}
             }
         }
-        self.mark_dirty();
+        self.request_frame();
     }
 
     /// Merge the active tab's columns into the target tab (appended to the right).

@@ -229,6 +229,7 @@ impl AppDelegate {
 
     /// Start a single global NSTimer that ticks all windows.
     fn start_global_timer(&self, fps: u32) {
+        crate::renderer::frame_stats::start();
         let ivars = self.ivars() as *const AppDelegateIvars;
         let timer = unsafe {
             NSTimer::scheduledTimerWithTimeInterval_repeats_block(
@@ -909,6 +910,9 @@ fn handle_ipc_command_sync(
             handle_ipc_reload_config(windows)
         }
         IpcCommand::AutoPause { enabled, hours } => handle_ipc_auto_pause(enabled, hours),
+        IpcCommand::FrameStats { reset } => crate::ipc::IpcResponse::Ok {
+            data: Some(crate::renderer::frame_stats::snapshot(reset)),
+        },
         // Run by `crate::ipc::host::dispatch` before this dispatcher. Reaching
         // here means that routing was lost in a refactor.
         IpcCommand::ListPanes

@@ -22,9 +22,6 @@ pub struct RenderContext {
     pub(super) command_queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     pub(super) pipeline: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     pub(super) atlas: GlyphAtlas,
-    /// Atlas dimensions as the shader reads them, rewritten when the atlas grows.
-    pub(super) atlas_size_buf: Retained<ProtocolObject<dyn MTLBuffer>>,
-    last_atlas_size: [f32; 2],
     pub(super) font_size: f64,
     pub(super) font_name: String,
     /// Backing scale factor of the display the renderer currently draws on.
@@ -45,21 +42,10 @@ impl RenderContext {
         let pipeline = pipeline::create_pipeline(device, pixel_format);
         let atlas = GlyphAtlas::new(device, config.font.size * scale, scale, &config.font.family);
 
-        let atlas_size = [atlas.atlas_width as f32, atlas.atlas_height as f32];
-        let atlas_size_buf = unsafe {
-            device.newBufferWithBytes_length_options(
-                NonNull::new(atlas_size.as_ptr() as *mut _).unwrap(),
-                std::mem::size_of_val(&atlas_size),
-                MTLResourceOptions::CPUCacheModeDefaultCache,
-            )
-        }.unwrap();
-
         RenderContext {
             command_queue,
             pipeline,
             atlas,
-            atlas_size_buf,
-            last_atlas_size: atlas_size,
             font_size: config.font.size,
             font_name: config.font.family.clone(),
             scale: scale as f32,
@@ -72,25 +58,21 @@ impl RenderContext {
         let device = self.atlas.device.clone();
         self.scale = scale as f32;
         self.atlas = GlyphAtlas::new(&device, self.font_size * scale, scale, &self.font_name);
-        // Update atlas size buffer
-        let atlas_size = [self.atlas.atlas_width as f32, self.atlas.atlas_height as f32];
-        self.last_atlas_size = atlas_size;
-        unsafe {
-            let ptr = self.atlas_size_buf.contents().as_ptr() as *mut [f32; 2];
-            *ptr = atlas_size;
-        }
     }
 
-    /// Update atlas size buffer if atlas grew
-    pub(super) fn sync_atlas_size(&mut self) {
+    /// Hand the shader the atlas size it divides texture coordinates by
+    /// (vertex buffer 2). Copied into the command buffer by `setVertexBytes`,
+    /// so a frame still in flight keeps the size it was encoded with when the
+    /// atlas grows afterwards.
+    pub(super) fn bind_atlas_size(&self, encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>) {
         let atlas_size = [self.atlas.atlas_width as f32, self.atlas.atlas_height as f32];
-        if atlas_size != self.last_atlas_size {
-            self.last_atlas_size = atlas_size;
-            unsafe {
-                let ptr = self.atlas_size_buf.contents().as_ptr() as *mut [f32; 2];
-                *ptr = atlas_size;
-            }
-        }
+        unsafe {
+            encoder.setVertexBytes_length_atIndex(
+                NonNull::new(atlas_size.as_ptr() as *mut std::ffi::c_void).unwrap(),
+                std::mem::size_of_val(&atlas_size),
+                2,
+            )
+        };
     }
 
     /// Horizontal pane padding in pixels for the current display scale.
@@ -117,8 +99,6 @@ impl RenderContext {
         scale: f32,
     ) -> f32 {
         let cell_w = self.atlas.cell_width * scale;
-        let atlas_w = self.atlas.atlas_width as f32;
-        let atlas_h = self.atlas.atlas_height as f32;
 
         for c in text.chars() {
             if self.atlas.glyph(c).is_none() {
@@ -137,10 +117,11 @@ impl RenderContext {
 
             let gw = glyph.width as f32 * scale;
             let gh = glyph.height as f32 * scale;
-            let tx = glyph.x as f32 / atlas_w;
-            let ty = glyph.y as f32 / atlas_h;
-            let tw = glyph.width as f32 / atlas_w;
-            let th = glyph.height as f32 / atlas_h;
+            // Atlas pixels; the vertex shader divides by the atlas size.
+            let tx = glyph.x as f32;
+            let ty = glyph.y as f32;
+            let tw = glyph.width as f32;
+            let th = glyph.height as f32;
 
             vertices.push(Vertex { position: [x, y], tex_coords: [tx, ty], color: fg, bg_color: no_bg });
             vertices.push(Vertex { position: [x + gw, y], tex_coords: [tx + tw, ty], color: fg, bg_color: no_bg });
@@ -181,8 +162,6 @@ impl RenderContext {
         scale: f32,
     ) -> f32 {
         let cell_w = self.atlas.overlay_cell_width * scale;
-        let atlas_w = self.atlas.atlas_width as f32;
-        let atlas_h = self.atlas.atlas_height as f32;
 
         for c in text.chars() {
             if self.atlas.overlay_glyph(c).is_none() {
@@ -201,10 +180,11 @@ impl RenderContext {
 
             let gw = glyph.width as f32 * scale;
             let gh = glyph.height as f32 * scale;
-            let tx = glyph.x as f32 / atlas_w;
-            let ty = glyph.y as f32 / atlas_h;
-            let tw = glyph.width as f32 / atlas_w;
-            let th = glyph.height as f32 / atlas_h;
+            // Atlas pixels; the vertex shader divides by the atlas size.
+            let tx = glyph.x as f32;
+            let ty = glyph.y as f32;
+            let tw = glyph.width as f32;
+            let th = glyph.height as f32;
 
             // Snap to integer pixels so the nearest-sampled glyph stays crisp
             // (fractional positions smear the bitmap edges).

@@ -649,6 +649,29 @@ pub(super) struct PaneSwitcherState {
     /// Every pane's (bell, unread completion) when this snapshot was built,
     /// so the tick can tell when a row's dot has gone stale.
     pub(super) attention: Vec<(PaneId, bool, bool)>,
+    /// Subject colours of the boxes (`switcher_subject_colors`).
+    pub(super) subject_colors: SubjectColors,
+}
+
+/// Colour index of each subject box: headers by (tab, name), members by pane.
+#[derive(Default)]
+pub(super) struct SubjectColors {
+    pub(super) headers: std::collections::HashMap<(crate::pane::TabId, String), usize>,
+    pub(super) members: std::collections::HashMap<PaneId, usize>,
+}
+
+/// Set every pane row's dots to `attention` (pane id, bell, completion).
+fn patch_attention(columns: &mut [Vec<SwitcherRow>], attention: &[(PaneId, bool, bool)]) {
+    let by_pane: std::collections::HashMap<PaneId, (bool, bool)> =
+        attention.iter().map(|&(id, b, c)| (id, (b, c))).collect();
+    for row in columns.iter_mut().flatten() {
+        if let SwitcherRow::Pane { pane_id, has_bell, has_completion, .. } = row {
+            if let Some(&(b, c)) = by_pane.get(pane_id) {
+                *has_bell = b;
+                *has_completion = c;
+            }
+        }
+    }
 }
 
 /// What a paused pane's row shows where the running binary would be.
@@ -977,7 +1000,7 @@ impl KovaView {
             }
         }
         self.pane_switcher_clamp_scroll();
-        self.mark_dirty();
+        self.request_frame();
     }
 
     /// What the open overlay is showing: the attention-only flag, and which
@@ -985,6 +1008,24 @@ impl KovaView {
     pub(super) fn pane_switcher_modes(&self) -> (bool, SwitcherView) {
         let guard = self.ivars().pane_switcher.borrow();
         guard.as_ref().map_or((false, SwitcherView::Panes), |s| (s.filtered, s.view))
+    }
+
+    /// The subject colours the open list paints its boxes with, by tab and
+    /// name for a header and by pane for a member: read when the list opens
+    /// (and when `c` cycles one), not on every tick it stays open.
+    pub(super) fn switcher_subject_colors(&self) -> SubjectColors {
+        let mut colors = SubjectColors::default();
+        for t in self.ivars().tabs.borrow().iter() {
+            for (name, color) in &t.subject_colors {
+                colors.headers.insert((t.id, name.clone()), *color);
+            }
+            t.for_each_pane(&mut |p| {
+                if let Some(color) = p.subject.as_deref().and_then(|n| t.subject_color(n)) {
+                    colors.members.insert(p.id, color);
+                }
+            });
+        }
+        colors
     }
 
     /// Each pane's (bell, unread completion), as the switcher rows show them:
@@ -1047,16 +1088,28 @@ impl KovaView {
         self.pane_switcher_clamp_scroll();
     }
 
-    /// Called on each tick: rebuild an open switcher whose dots no longer
-    /// match the panes. A bell or a finished command arriving from a pane's
-    /// output (BEL, OSC 133;D) would otherwise stay invisible until reopening.
+    /// Called on each tick: bring an open switcher's dots back in line with
+    /// the panes. A bell or a finished command arriving from a pane's output
+    /// (BEL, OSC 133;D) would otherwise stay invisible until reopening. The
+    /// full lists only change their dots, patched in place; the attention-only
+    /// list changes its membership, and is rebuilt.
     pub fn poll_pane_switcher(&self) {
-        let stale = {
-            let guard = self.ivars().pane_switcher.borrow();
-            let Some(state) = guard.as_ref() else { return };
-            state.attention != self.pane_attention()
+        let attention = self.pane_attention();
+        let rebuild = {
+            let mut guard = self.ivars().pane_switcher.borrow_mut();
+            let Some(state) = guard.as_mut() else { return };
+            if state.attention == attention {
+                return;
+            }
+            if state.filtered {
+                true
+            } else {
+                patch_attention(&mut state.columns, &attention);
+                state.attention = attention;
+                false
+            }
         };
-        if stale {
+        if rebuild {
             self.refresh_open_pane_switcher();
         }
     }
@@ -1171,12 +1224,11 @@ impl KovaView {
                     }
                     // The conversation's open items. A restored pane whose
                     // resume line still waits at the prompt holds it too.
-                    let raf = pane
+                    let (todos, ideas) = pane
                         .claude_session_id()
                         .or_else(|| pending_session_id(last_command.as_deref()).map(str::to_string))
-                        .and_then(|id| crate::raf::load(&id))
-                        .unwrap_or_default();
-                    let (raf_todo, raf_idea) = crate::raf::marker_parts(raf.todos.len(), raf.ideas.len());
+                        .map_or((0, 0), |id| crate::raf::counts(&id));
+                    let (raf_todo, raf_idea) = crate::raf::marker_parts(todos, ideas);
                     let row = SwitcherRow::Pane {
                         pane_id: pane.id,
                         title,
@@ -1297,6 +1349,7 @@ impl KovaView {
 
         let scroll = vec![0usize; columns.len()];
         let attention = self.pane_attention();
+        let subject_colors = self.switcher_subject_colors();
         *self.ivars().pane_switcher.borrow_mut() = Some(PaneSwitcherState {
             columns,
             selected_col,
@@ -1307,9 +1360,10 @@ impl KovaView {
             view,
             memory_total,
             attention,
+            subject_colors,
         });
         self.pane_switcher_clamp_scroll();
-        self.mark_dirty();
+        self.request_frame();
     }
 
     /// Adjust the selected column's scroll offset so the selected row stays visible.
@@ -1341,7 +1395,7 @@ impl KovaView {
         // Escape → close
         if keycode == 0x35 {
             *self.ivars().pane_switcher.borrow_mut() = None;
-            self.mark_dirty();
+            self.request_frame();
             return;
         }
 
@@ -1377,7 +1431,11 @@ impl KovaView {
                 if let Some(t) = self.ivars().tabs.borrow_mut().iter_mut().find(|t| t.id == tab) {
                     t.cycle_subject_color(&name);
                 }
-                self.mark_dirty();
+                let colors = self.switcher_subject_colors();
+                if let Some(state) = self.ivars().pane_switcher.borrow_mut().as_mut() {
+                    state.subject_colors = colors;
+                }
+                self.request_frame();
                 return;
             }
         }
@@ -1574,7 +1632,7 @@ impl KovaView {
             }
         }
         self.pane_switcher_clamp_scroll();
-        self.mark_dirty();
+        self.request_frame();
     }
 
     /// Cmd+B inside the switcher. A pane row toggles its bookmark and the list
@@ -1613,7 +1671,7 @@ impl KovaView {
                     }
                 }
                 self.pane_switcher_clamp_scroll();
-                self.mark_dirty();
+                self.request_frame();
             }
         }
     }
@@ -1718,7 +1776,7 @@ impl KovaView {
             }
         }
         self.pane_switcher_clamp_scroll();
-        self.mark_dirty();
+        self.request_frame();
     }
 
     /// The pane on the selected switcher row, if the selection is on one.
@@ -1742,7 +1800,7 @@ impl KovaView {
                 *background = false;
             }
         }
-        self.mark_dirty();
+        self.request_frame();
     }
 
     fn pane_switcher_selected_pane(&self) -> Option<PaneId> {
@@ -1770,7 +1828,7 @@ impl KovaView {
             }
         }
         self.pane_switcher_clamp_scroll();
-        self.mark_dirty();
+        self.request_frame();
     }
 
     /// Move the pane on the selected switcher row one step in its tab's order.
@@ -2073,7 +2131,7 @@ impl KovaView {
             }
         }
         self.pane_switcher_clamp_scroll();
-        self.mark_dirty();
+        self.request_frame();
     }
 
     /// Cmd+Up/Down on a subject header: move the whole box one line of the
@@ -2249,7 +2307,7 @@ impl KovaView {
             if next != *sc {
                 *sc = next;
                 drop(guard);
-                self.mark_dirty();
+                self.request_frame();
             }
         }
     }
@@ -2301,7 +2359,7 @@ impl KovaView {
                 state.selected_col = c;
                 state.selected_row = r;
             }
-            self.mark_dirty();
+            self.request_frame();
             self.pane_switcher_rename_subject(tab, &name);
             return;
         }
@@ -2368,6 +2426,23 @@ mod tests {
                     .collect()
             })
             .collect()
+    }
+
+    #[test]
+    fn a_bell_patches_the_dots_of_the_open_list_in_place() {
+        let mut grid = switcher_grid(&["h..", "hk."]);
+        // Give the three pane rows ids 1, 2, 3.
+        let mut next = 1;
+        for row in grid.iter_mut().flatten() {
+            if let SwitcherRow::Pane { pane_id, .. } = row {
+                *pane_id = next;
+                next += 1;
+            }
+        }
+        patch_attention(&mut grid, &[(1, true, false), (3, false, true)]);
+        assert_eq!(switcher_spec(&grid), vec!["hb.", "hkc"]);
+        patch_attention(&mut grid, &[(1, false, false), (2, false, true), (3, false, false)]);
+        assert_eq!(switcher_spec(&grid), vec!["h.c", "hk."]);
     }
 
     /// Render a grid back to the compact spec, so a filtered grid can be

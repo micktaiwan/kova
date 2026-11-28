@@ -5,6 +5,7 @@ pub mod pty;
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -166,6 +167,73 @@ impl Default for Cell {
     }
 }
 
+/// What a frame needs to know of a terminal before deciding to draw it,
+/// readable without the terminal's lock: shared with `TerminalState`, which
+/// keeps writing them under its write lock.
+#[derive(Clone)]
+pub struct TermSignals {
+    pub dirty: Arc<AtomicBool>,
+    pub cursor_move_epoch: Arc<AtomicU32>,
+    pub sync: Arc<SyncState>,
+}
+
+/// How long a synchronized-output burst may hold a pane on its previous
+/// frame: a lost `?2026l` must not freeze it.
+pub const SYNC_WINDOW_MS: u128 = 150;
+
+/// DEC 2026 synchronized output as two atomics: whether a burst is open, and
+/// when it started (nanoseconds since the first use, `u64::MAX` for none).
+/// The start is written before the flag goes up and cleared after it goes
+/// down, so a reader that sees the flag also sees its start.
+pub struct SyncState {
+    active: AtomicBool,
+    since_ns: AtomicU64,
+}
+
+impl Default for SyncState {
+    fn default() -> Self {
+        SyncState { active: AtomicBool::new(false), since_ns: AtomicU64::new(u64::MAX) }
+    }
+}
+
+fn sync_clock_ns() -> u64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_nanos() as u64
+}
+
+impl SyncState {
+    fn elapsed_ms(&self) -> Option<u128> {
+        let since = self.since_ns.load(Ordering::Acquire);
+        (since != u64::MAX).then(|| (sync_clock_ns().saturating_sub(since) / 1_000_000) as u128)
+    }
+
+    /// `?2026h`. A repeated one inside a live window keeps its start, or the
+    /// fallback timeout would never fire; one after the window expired (its
+    /// `?2026l` was lost) starts a new burst.
+    pub fn begin(&self) {
+        if self.elapsed_ms().is_none_or(|ms| ms >= SYNC_WINDOW_MS) {
+            self.since_ns.store(sync_clock_ns(), Ordering::Release);
+        }
+        self.active.store(true, Ordering::Release);
+    }
+
+    /// `?2026l`, or a reset.
+    pub fn end(&self) {
+        self.active.store(false, Ordering::Release);
+        self.since_ns.store(u64::MAX, Ordering::Release);
+    }
+
+    /// The mode is set (what DECRQM reports), expired window or not.
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+
+    /// Inside a burst the renderer holds the pane on its previous frame.
+    pub fn in_window(&self) -> bool {
+        self.is_active() && self.elapsed_ms().is_some_and(|ms| ms < SYNC_WINDOW_MS)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Row {
     pub cells: Vec<Cell>,
@@ -244,10 +312,15 @@ pub struct TerminalState {
     pub cursor_visible: bool,
     // Cursor shape (DECSCUSR)
     pub cursor_shape: CursorShape,
-    // Incremented on every cursor move to reset blink phase
-    pub cursor_move_epoch: AtomicU32,
-    // Dirty flag for render optimization
-    pub dirty: AtomicBool,
+    // Incremented on every cursor move to reset blink phase. Shared
+    // (`signals`): the renderer reads it without the terminal lock.
+    pub cursor_move_epoch: Arc<AtomicU32>,
+    // Dirty flag for render optimization, shared like the epoch.
+    pub dirty: Arc<AtomicBool>,
+    /// Inside a parser batch (`begin_batch`): the cursor epoch is bumped and
+    /// the dirty flag set once for the whole batch, not once per character.
+    in_batch: AtomicBool,
+    batch_moved: AtomicBool,
     // Alternate screen buffer
     alt_grid: Option<Vec<Row>>,
     alt_cursor: Option<(u16, u16)>,
@@ -265,8 +338,9 @@ pub struct TerminalState {
     // Text selection
     pub selection: Option<Selection>,
     // Synchronized output (DEC mode 2026)
-    pub synchronized_output: bool,
-    pub sync_output_since: Option<Instant>,
+    /// DEC 2026 synchronized output, in a form the renderer reads without
+    /// the terminal lock (`SyncState`).
+    pub sync: Arc<SyncState>,
     // Bracketed paste mode (DEC mode 2004)
     pub bracketed_paste: bool,
     // Cursor keys mode (DECCKM, mode 1) — true = application mode (ESC O), false = normal (CSI)
@@ -428,8 +502,10 @@ impl TerminalState {
             origin_mode: false,
             cursor_visible: true,
             cursor_shape: CursorShape::Block,
-            cursor_move_epoch: AtomicU32::new(0),
-            dirty: AtomicBool::new(true),
+            cursor_move_epoch: Arc::new(AtomicU32::new(0)),
+            dirty: Arc::new(AtomicBool::new(true)),
+            in_batch: AtomicBool::new(false),
+            batch_moved: AtomicBool::new(false),
             alt_grid: None,
             alt_cursor: None,
             in_alt_screen: false,
@@ -439,8 +515,7 @@ impl TerminalState {
             title: None,
             osc1_title: None,
             selection: None,
-            synchronized_output: false,
-            sync_output_since: None,
+            sync: Arc::new(SyncState::default()),
             bracketed_paste: false,
             cursor_keys_application: false,
             auto_wrap: true,
@@ -1219,10 +1294,9 @@ impl TerminalState {
         }
 
         // Ensure grid has correct number of rows
-        self.grid.resize(
-            self.rows as usize,
-            Row::new(self.cols as usize, &self.blank),
-        );
+        // The blank row is built only when the grid is actually short.
+        let (cols, blank) = (self.cols as usize, &self.blank);
+        self.grid.resize_with(self.rows as usize, || Row::new(cols, blank));
         self.dirty.store(true, Ordering::Relaxed);
     }
 
@@ -1239,10 +1313,9 @@ impl TerminalState {
             self.grid.insert(top, new_line);
         }
 
-        self.grid.resize(
-            self.rows as usize,
-            Row::new(self.cols as usize, &self.blank),
-        );
+        // The blank row is built only when the grid is actually short.
+        let (cols, blank) = (self.cols as usize, &self.blank);
+        self.grid.resize_with(self.rows as usize, || Row::new(cols, blank));
         self.dirty.store(true, Ordering::Relaxed);
     }
 
@@ -1613,10 +1686,9 @@ impl TerminalState {
             }
             self.grid.insert(row_u, Row::new(self.cols as usize, &fill));
         }
-        self.grid.resize(
-            self.rows as usize,
-            Row::new(self.cols as usize, &self.blank),
-        );
+        // The blank row is built only when the grid is actually short.
+        let (cols, blank) = (self.cols as usize, &self.blank);
+        self.grid.resize_with(self.rows as usize, || Row::new(cols, blank));
         self.cursor_x = 0;
         self.pending_wrap = false;
         self.cursor_moved();
@@ -1645,10 +1717,9 @@ impl TerminalState {
             self.grid
                 .insert(insert_pos, Row::new(self.cols as usize, &fill));
         }
-        self.grid.resize(
-            self.rows as usize,
-            Row::new(self.cols as usize, &self.blank),
-        );
+        // The blank row is built only when the grid is actually short.
+        let (cols, blank) = (self.cols as usize, &self.blank);
+        self.grid.resize_with(self.rows as usize, || Row::new(cols, blank));
         self.cursor_x = 0;
         self.pending_wrap = false;
         self.cursor_moved();
@@ -1665,6 +1736,10 @@ impl TerminalState {
         let col = self.cursor_x as usize;
         let fill = self.bce_blank();
         if row < self.grid.len() {
+            // Past the cells right of the cursor, another round only removes
+            // a fill cell to push it back: `n` from the sequence is bounded
+            // there, so a huge count costs one row, not n shifts of it.
+            let n = (n as usize).min(self.grid[row].cells.len().saturating_sub(col));
             for _ in 0..n {
                 if col < self.grid[row].cells.len() {
                     self.grid[row].cells.remove(col);
@@ -1685,6 +1760,9 @@ impl TerminalState {
         let fill = self.bce_blank();
         if row < self.grid.len() {
             let cells = &mut self.grid[row].cells;
+            // Same bound as `delete_chars`: once every cell from the cursor
+            // on is a fill cell, another round changes nothing.
+            let n = (n as usize).min(cells.len().saturating_sub(col));
             for _ in 0..n {
                 if col < cells.len() {
                     cells.pop();
@@ -1779,8 +1857,38 @@ impl TerminalState {
     }
 
     fn cursor_moved(&self) {
+        // In a parser batch, once is enough: nobody reads the epoch or the
+        // flag before the batch releases the write lock, and readers only
+        // compare the epoch with the last value they saw.
+        if self.in_batch.load(Ordering::Relaxed) {
+            if self.batch_moved.load(Ordering::Relaxed) {
+                return;
+            }
+            self.batch_moved.store(true, Ordering::Relaxed);
+        }
         self.dirty.store(true, Ordering::Relaxed);
         self.cursor_move_epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The parser is about to replay a batch of operations under the write
+    /// lock (`VteHandler::apply_ops`): cursor moves are counted once.
+    pub(crate) fn begin_batch(&self) {
+        self.in_batch.store(true, Ordering::Relaxed);
+        self.batch_moved.store(false, Ordering::Relaxed);
+    }
+
+    pub(crate) fn end_batch(&self) {
+        self.in_batch.store(false, Ordering::Relaxed);
+        self.batch_moved.store(false, Ordering::Relaxed);
+    }
+
+    /// The flags the renderer reads without taking this terminal's lock.
+    pub fn signals(&self) -> TermSignals {
+        TermSignals {
+            dirty: self.dirty.clone(),
+            cursor_move_epoch: self.cursor_move_epoch.clone(),
+            sync: self.sync.clone(),
+        }
     }
 
     pub fn scroll_offset(&self) -> i32 {
@@ -1867,8 +1975,7 @@ impl TerminalState {
         self.italic = false;
         self.underline = false;
         self.strikethrough = false;
-        self.synchronized_output = false;
-        self.sync_output_since = None;
+        self.sync.end();
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
@@ -2160,6 +2267,7 @@ impl TerminalState {
                 grid.pop();
             }
             grid.truncate(nr);
+            Self::pad_grid_rows(&mut grid, new_cols as usize, &self.blank);
             while grid.len() < nr {
                 grid.push(Row::new(new_cols as usize, &self.blank));
             }
@@ -2277,6 +2385,12 @@ impl TerminalState {
     /// A cell only counts as blank when it is visually indistinguishable from
     /// the default blank — colored-bg spaces (BCE fills, painted bands) are
     /// content and must survive reflow.
+    ///
+    /// Rows come out unpadded, each allocated to its exact length: most of
+    /// them go to the scrollback, where padding to `new_cols` was only trimmed
+    /// off again (and the vector shrunk, a second allocation). The caller pads
+    /// the rows that land in the grid (`pad_grid_rows`). Padding adds `blank`
+    /// cells, which trimming removes, so the scrollback rows are the same.
     fn wrap_logical_line(cells: Vec<Cell>, new_cols: usize, blank: &Cell) -> Vec<Row> {
         // Trim trailing blank cells. '\0' continuations are content — see
         // trim_trailing_blanks.
@@ -2287,11 +2401,13 @@ impl TerminalState {
 
         if len == 0 {
             // Entirely blank logical line → single blank row (hard newline)
-            return vec![Row::new(new_cols, blank)];
+            return vec![Row { cells: Vec::new(), wrapped: false }];
         }
 
         let trimmed = &cells[..len];
         let mut rows: Vec<Row> = Vec::new();
+        // One scratch row for the whole line; each emitted row is a clone of
+        // it, which allocates exactly its length.
         let mut current: Vec<Cell> = Vec::with_capacity(new_cols);
         let mut i = 0;
         while i < trimmed.len() {
@@ -2305,12 +2421,11 @@ impl TerminalState {
                     i += 2;
                     continue;
                 }
-                current.resize(new_cols, blank.clone());
                 rows.push(Row {
-                    cells: current,
+                    cells: current.clone(),
                     wrapped: true,
                 });
-                current = Vec::with_capacity(new_cols);
+                current.clear();
             }
             current.push(trimmed[i].clone());
             if pair {
@@ -2319,9 +2434,8 @@ impl TerminalState {
             i += needed;
         }
         if !current.is_empty() || rows.is_empty() {
-            current.resize(new_cols, blank.clone());
             rows.push(Row {
-                cells: current,
+                cells: current.clone(),
                 wrapped: true,
             });
         }
@@ -2330,6 +2444,16 @@ impl TerminalState {
             last.wrapped = false;
         }
         rows
+    }
+
+    /// Bring reflowed rows that land in the grid to the full width, as the
+    /// grid always holds them (`wrap_logical_line` leaves them unpadded).
+    fn pad_grid_rows(grid: &mut [Row], cols: usize, blank: &Cell) {
+        for row in grid {
+            if row.cells.len() < cols {
+                row.cells.resize(cols, blank.clone());
+            }
+        }
     }
 
     /// Locate original cell index `target` of a logical line in the output
@@ -2475,6 +2599,19 @@ impl TerminalState {
         } else {
             Some((sel.end, sel.anchor))
         }
+    }
+
+    /// The columns of `abs_line` the selection covers, inclusive and clipped
+    /// to the row: what `is_selected` answers cell by cell, in one call.
+    pub fn selected_cols(&self, abs_line: usize) -> Option<(u16, u16)> {
+        let (start, end) = self.ordered_selection()?;
+        if abs_line < start.line || abs_line > end.line || self.cols == 0 {
+            return None;
+        }
+        let lo = if abs_line == start.line { start.col } else { 0 };
+        let hi = if abs_line == end.line { end.col } else { u16::MAX };
+        let hi = hi.min(self.cols - 1);
+        (lo <= hi).then_some((lo, hi))
     }
 
     pub fn is_selected(&self, abs_line: usize, col: u16) -> bool {
@@ -2704,6 +2841,9 @@ impl TerminalState {
         let Some((mode, anchor)) = self.selection.as_ref().map(|s| (s.mode, s.anchor)) else {
             return;
         };
+        // A drag that stays in the same cell changes nothing on screen: the
+        // pane is redrawn only when the selection actually moved.
+        let before = self.selection.as_ref().map(|s| (s.anchor, s.end));
         match mode {
             SelectionMode::Word => {
                 let (wstart, wend) = self.word_bounds_at(pos);
@@ -2753,7 +2893,9 @@ impl TerminalState {
                 }
             }
         }
-        self.dirty.store(true, Ordering::Relaxed);
+        if self.selection.as_ref().map(|s| (s.anchor, s.end)) != before {
+            self.dirty.store(true, Ordering::Relaxed);
+        }
     }
 
     /// Mouse up: a click that did not move clears its empty selection and copies
@@ -3631,6 +3773,184 @@ mod tests {
     }
 
     // --- Scroll regions (regression net) ---
+
+    #[test]
+    fn sync_state_follows_the_rules_the_two_fields_had() {
+        let s = SyncState::default();
+        assert!(!s.is_active() && !s.in_window());
+        s.begin();
+        assert!(s.is_active() && s.in_window());
+        // A repeated ?2026h inside the window keeps the start.
+        let start = s.since_ns.load(Ordering::Relaxed);
+        s.begin();
+        assert_eq!(s.since_ns.load(Ordering::Relaxed), start);
+        // Past the window the pane is drawn again, the mode still reported set.
+        std::thread::sleep(std::time::Duration::from_millis(160));
+        assert!(s.is_active() && !s.in_window());
+        // A ?2026h after an expired window (lost ?2026l) starts a new burst.
+        s.begin();
+        assert!(s.in_window());
+        s.end();
+        assert!(!s.is_active() && !s.in_window());
+        assert_eq!(s.since_ns.load(Ordering::Relaxed), u64::MAX);
+    }
+
+    #[test]
+    fn a_batch_bumps_the_cursor_epoch_once() {
+        let mut t = term(20, 3);
+        t.begin_batch();
+        put_str(&mut t, "hello");
+        t.newline();
+        put_str(&mut t, "world");
+        t.end_batch();
+        assert_eq!(t.cursor_move_epoch.load(Ordering::Relaxed), 1);
+        assert!(t.dirty.load(Ordering::Relaxed));
+        // Outside a batch, every move still counts (input, scrolling…).
+        put_str(&mut t, "ab");
+        assert_eq!(t.cursor_move_epoch.load(Ordering::Relaxed), 3);
+    }
+
+    /// The bound on DCH / ICH counts changes nothing: for every count up
+    /// to well past the row, the row equals what the unbounded loop made.
+    #[test]
+    fn bounded_insert_and_delete_chars_match_the_unbounded_loop() {
+        let unbounded = |cells: &mut Vec<Cell>, col: usize, n: usize, fill: &Cell, delete: bool| {
+            for _ in 0..n {
+                if col < cells.len() {
+                    if delete {
+                        cells.remove(col);
+                        cells.push(fill.clone());
+                    } else {
+                        cells.pop();
+                        cells.insert(col, fill.clone());
+                    }
+                }
+            }
+        };
+        for delete in [true, false] {
+            for col in [0u16, 3, 9] {
+                for n in [0u16, 1, 5, 7, 10, 25, 300] {
+                    let mut t = term(10, 2);
+                    put_str(&mut t, "abcdefghij");
+                    t.cursor_x = col;
+                    t.cursor_y = 0;
+                    let mut expected = t.grid[0].cells.clone();
+                    let fill = t.bce_blank();
+                    unbounded(&mut expected, col as usize, n as usize, &fill, delete);
+                    if delete { t.delete_chars(n) } else { t.insert_chars(n) }
+                    assert!(cells_eq(&t.grid[0].cells, &expected), "delete={delete} col={col} n={n}");
+                }
+            }
+        }
+        // A hostile count is one pass over the row.
+        let mut t = term(200, 2);
+        t.cursor_x = 0;
+        let start = std::time::Instant::now();
+        for _ in 0..100 {
+            t.delete_chars(u16::MAX);
+            t.insert_chars(u16::MAX);
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    /// `wrap_logical_line` as it was before item 13 (b): every row padded
+    /// to `new_cols`. Kept to show the new rows are the same once padded
+    /// (grid) or trimmed (scrollback).
+    fn wrap_logical_line_padded(cells: Vec<Cell>, new_cols: usize, blank: &Cell) -> Vec<Row> {
+        let len = cells
+            .iter()
+            .rposition(|c| c.c != ' ' || c.cluster.is_some() || c.bg != blank.bg)
+            .map_or(0, |i| i + 1);
+        if len == 0 {
+            return vec![Row::new(new_cols, blank)];
+        }
+        let trimmed = &cells[..len];
+        let mut rows: Vec<Row> = Vec::new();
+        let mut current: Vec<Cell> = Vec::with_capacity(new_cols);
+        let mut i = 0;
+        while i < trimmed.len() {
+            let pair = trimmed[i].c != '\0' && i + 1 < trimmed.len() && trimmed[i + 1].c == '\0';
+            let needed = if pair { 2 } else { 1 };
+            if current.len() + needed > new_cols {
+                if needed > new_cols {
+                    i += 2;
+                    continue;
+                }
+                current.resize(new_cols, blank.clone());
+                rows.push(Row { cells: current, wrapped: true });
+                current = Vec::with_capacity(new_cols);
+            }
+            current.push(trimmed[i].clone());
+            if pair {
+                current.push(trimmed[i + 1].clone());
+            }
+            i += needed;
+        }
+        if !current.is_empty() || rows.is_empty() {
+            current.resize(new_cols, blank.clone());
+            rows.push(Row { cells: current, wrapped: true });
+        }
+        if let Some(last) = rows.last_mut() {
+            last.wrapped = false;
+        }
+        rows
+    }
+
+    #[test]
+    fn unpadded_wrap_rows_equal_the_padded_ones_once_padded_or_trimmed() {
+        let t = term(10, 4);
+        let blank = t.blank.clone();
+        let (fg, bg) = (t.default_fg, t.default_bg);
+        let cell = |c: char| Cell { c, ..blank.clone() };
+        let wide = |c: char| [Cell { c, ..blank.clone() }, Cell { c: '\0', ..blank.clone() }];
+        let colored = Cell { c: ' ', bg: [9, 9, 9], ..blank.clone() };
+        let underlined = Cell { c: ' ', attrs: CellAttrs::UNDERLINE, ..blank.clone() };
+        let mut lines: Vec<Vec<Cell>> = vec![
+            vec![],
+            vec![cell(' '); 7],
+            "hello world, this is a long line".chars().map(cell).collect(),
+            "ab   ".chars().map(cell).collect(),
+        ];
+        let mut mixed: Vec<Cell> = Vec::new();
+        for i in 0..23 {
+            if i % 3 == 0 {
+                mixed.extend(wide('漢'));
+            } else if i % 5 == 0 {
+                mixed.push(colored.clone());
+            } else if i % 7 == 0 {
+                mixed.push(underlined.clone());
+            } else {
+                mixed.push(cell('x'));
+            }
+        }
+        lines.push(mixed.clone());
+        mixed.extend(vec![cell(' '); 4]);
+        lines.push(mixed);
+        for line in &lines {
+            for cols in 1..14 {
+                let old = wrap_logical_line_padded(line.clone(), cols, &blank);
+                let new = TerminalState::wrap_logical_line(line.clone(), cols, &blank);
+                assert_eq!(old.len(), new.len());
+                for (o, n) in old.iter().zip(&new) {
+                    assert_eq!(o.wrapped, n.wrapped);
+                    let mut padded = Row { cells: n.cells.clone(), wrapped: n.wrapped };
+                    TerminalState::pad_grid_rows(std::slice::from_mut(&mut padded), cols, &blank);
+                    assert_eq!(cells_eq(&padded.cells, &o.cells), true, "grid row, {cols} cols");
+                    let (mut ot, mut nt) = (o.clone(), n.clone());
+                    ot.trim_trailing_blanks(fg, bg);
+                    nt.trim_trailing_blanks(fg, bg);
+                    assert!(cells_eq(&ot.cells, &nt.cells), "scrollback row, {cols} cols");
+                }
+            }
+        }
+    }
+
+    fn cells_eq(a: &[Cell], b: &[Cell]) -> bool {
+        a.len() == b.len()
+            && a.iter().zip(b).all(|(x, y)| {
+                x.c == y.c && x.cluster == y.cluster && x.fg == y.fg && x.bg == y.bg && x.attrs == y.attrs && x.hyperlink_id == y.hyperlink_id
+            })
+    }
 
     #[test]
     fn reflow_keeps_line_straddling_scrollback_boundary() {

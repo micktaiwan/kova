@@ -15,16 +15,13 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
 
-use parking_lot::Mutex;
 
 /// How far up the process tree to look for the pane's shell.
 const MAX_ANCESTRY_DEPTH: usize = 3;
 
 /// The scan is re-run at most this often — same reason as in `claude_session`:
 /// a snapshot asks once per pane, and the foreground probe refreshes titles.
-const CACHE_TTL: Duration = Duration::from_secs(1);
 
 /// Name `proc_name` reports for the CLI. Codex ships as a single binary, so
 /// unlike Claude Code (a version-numbered file) the name is stable.
@@ -37,7 +34,6 @@ pub struct Session {
     pub name: Option<String>,
 }
 
-static CACHE: Mutex<Option<(Instant, HashMap<u32, Session>)>> = Mutex::new(None);
 
 /// Codex 0.153.4 appends name changes to `session_index.jsonl`. File order,
 /// not `updated_at`, decides which name wins. Empty names clear an older name.
@@ -93,8 +89,6 @@ fn attach_session_names(ids_by_pid: HashMap<u32, String>) -> HashMap<u32, Sessio
 /// `PROC_PIDFDVNODEPATHINFO` — not in the `libc` crate, from `sys/proc_info.h`.
 const PROC_PIDFDVNODEPATHINFO: libc::c_int = 2;
 
-/// `PROC_ALL_PIDS`, from `sys/proc_info.h`; likewise absent from `libc`.
-const PROC_ALL_PIDS: u32 = 1;
 
 /// `struct proc_fileinfo`, likewise absent from `libc`. Only its size matters
 /// here: it is the header `vnode_fdinfowithpath` puts before the path, so
@@ -144,26 +138,6 @@ fn process_name(pid: u32) -> Option<String> {
         return None;
     }
     Some(String::from_utf8_lossy(&buf[..ret as usize]).to_string())
-}
-
-/// Every PID alive right now.
-fn live_pids() -> Vec<u32> {
-    // Ask for the size first, then read with room to spare: processes come and
-    // go between the two calls.
-    let bytes = unsafe { libc::proc_listpids(PROC_ALL_PIDS, 0, std::ptr::null_mut(), 0) };
-    if bytes <= 0 {
-        return Vec::new();
-    }
-    let mut pids = vec![0i32; bytes as usize / std::mem::size_of::<i32>() + 64];
-    let size = (pids.len() * std::mem::size_of::<i32>()) as i32;
-    let got = unsafe {
-        libc::proc_listpids(PROC_ALL_PIDS, 0, pids.as_mut_ptr() as *mut libc::c_void, size)
-    };
-    if got <= 0 {
-        return Vec::new();
-    }
-    let count = got as usize / std::mem::size_of::<i32>();
-    pids[..count].iter().filter(|&&p| p > 0).map(|&p| p as u32).collect()
 }
 
 /// Paths of the regular files a process holds open.
@@ -251,11 +225,11 @@ pub fn session_id_from_rollout(path: &str) -> Option<String> {
 
 /// Build a map of "ancestor PID → Codex session id" by walking the live
 /// processes named `codex` and reading the transcript each holds open.
-fn scan_uncached() -> HashMap<u32, Session> {
+pub(crate) fn scan_pids(pids: &[u32]) -> HashMap<u32, Session> {
     let mut map = HashMap::new();
     let own_pid = std::process::id();
 
-    for pid in live_pids() {
+    for &pid in pids {
         if process_name(pid).as_deref() != Some(PROCESS_NAME) {
             continue;
         }
@@ -273,20 +247,6 @@ fn scan_uncached() -> HashMap<u32, Session> {
         }
     }
     attach_session_names(map)
-}
-
-/// The Codex session running under `shell_pid`, if any. Names share the process
-/// scan's one-second cache, so a rename refreshes without per-frame file I/O.
-pub fn for_shell(shell_pid: u32) -> Option<Session> {
-    let mut cache = CACHE.lock();
-    let fresh = match cache.as_ref() {
-        Some((at, _)) => at.elapsed() < CACHE_TTL,
-        None => false,
-    };
-    if !fresh {
-        *cache = Some((Instant::now(), scan_uncached()));
-    }
-    cache.as_ref().and_then(|(_, map)| map.get(&shell_pid).cloned())
 }
 
 /// True if `id` is safe to splice into a command line — same guard, and same
@@ -307,6 +267,7 @@ pub fn resume_command(session_id: &str) -> Option<String> {
     }
     Some(format!("codex resume {}", session_id))
 }
+
 
 #[cfg(test)]
 mod tests {
@@ -395,7 +356,7 @@ mod tests {
     #[ignore]
     fn finds_the_codex_sessions_running_right_now() {
         let t0 = std::time::Instant::now();
-        let map = scan_uncached();
+        let map = scan_pids(&crate::pi_session::live_pids());
         println!("scan took {:?}, {} ancestor(s) mapped", t0.elapsed(), map.len());
         for (pid, session) in &map {
             println!("  pid {} → {}, named: {}", pid, session.id, session.name.is_some());

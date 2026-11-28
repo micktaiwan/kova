@@ -716,6 +716,45 @@ settings now in force.
 
 ---
 
+### `frame-stats` — read the frame counters
+
+```json
+{ "cmd": "frame-stats" }
+{ "cmd": "frame-stats", "reset": true }
+```
+
+What the display costs, summed over every window since launch or since the
+last `reset` (`seconds` says how long that is). `reset: true` returns the
+counters, then zeroes them and starts a new window.
+
+- `tick`: one window tick (`KovaView::tick`), every timer tick, drawn or not.
+- `render_drawn` / `render_skipped`: `render_panes` calls that drew a frame,
+  and those that decided nothing visible changed.
+- `frames_presented`, `frames_skipped`, `frames_dropped` (a frame was due but
+  no drawable or command buffer came), `presented_per_second`.
+- `causes`: why each drawn frame was drawn, the first that held among
+  `not_ready` (a shell still loading), `retry` (a frame that got no drawable
+  is redrawn), `pane_output` (a visible pane's grid changed), `pane_key`
+  (something else a visible pane shows moved: status bar, focus, hover, a
+  visible cursor's blink), `sync` (a pane in a synchronized-output burst with
+  no coherent frame to show), `window` (the window asked for one: input in an
+  overlay, a tab switch…), `chrome` (the tab bar, global bar or subject strip
+  changed), `overlay` (an overlay's content changed), `clock`, `stats` (the
+  memory / process / I/O figures of the global bar changed), `animation`
+  (flash, fade, loading bar, help hint), `blink`.
+- `panes_rebuilt` / `panes_reused`: per pane and per drawn frame, whether its
+  vertices were built again or taken from its cache.
+- `pane_bytes` / `overlay_bytes`: vertex bytes written into GPU buffers for the
+  panes and for the bars and overlays.
+
+Timings are `{ "count", "mean_us", "max_us", "total_ms" }`.
+
+Kova.app only: a library host answers `command not supported by this host`.
+
+Response: `{ "ok": true, "data": { "seconds": 61.2, "tick": { "count": 3672, "mean_us": 41.5, "max_us": 2210.0, "total_ms": 152.4 }, "frames_presented": 120, "causes": { "pane_output": 88, … }, … } }`.
+
+---
+
 ### `close-pane` — close a pane by ID
 
 ```json

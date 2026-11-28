@@ -103,7 +103,7 @@ pub struct PaneExtras<'a> {
     /// status bar as Kova.app does.
     pub hovered_url: Option<(&'a [(usize, u16, u16)], &'a str)>,
     /// The Ctrl+F filter, when it is open.
-    pub filter: Option<&'a FilterRenderData>,
+    pub filter: Option<&'a FilterRenderData<'a>>,
 }
 
 /// Draws one pane into one layer. Owned by the library pane; dropping it
@@ -188,7 +188,7 @@ impl LayerRenderer {
     }
 
     fn cursor_epoch(pane: &PaneRenderData) -> Option<u32> {
-        pane.is_focused.then(|| pane.terminal.read().cursor_move_epoch.load(Ordering::Relaxed))
+        pane.is_focused.then(|| pane.signals.cursor_move_epoch.load(Ordering::Relaxed))
     }
 
     fn draw_key(&self, pane: &PaneRenderData, extras: &PaneExtras, blink_on: bool) -> PaneDrawKey {
@@ -213,7 +213,7 @@ impl LayerRenderer {
         if !pane.shell_ready || !self.pane.is_built() || PaneRenderer::in_sync_window(pane) {
             return true;
         }
-        if pane.terminal.read().dirty.load(Ordering::Relaxed) {
+        if pane.signals.dirty.load(Ordering::Relaxed) {
             return true;
         }
         self.pane.key_changed(&self.draw_key(pane, extras, blink_on))
@@ -233,6 +233,7 @@ impl LayerRenderer {
         let pane = PaneRenderData {
             viewport: super::PaneViewport { x: 0.0, y: 0.0, width: viewport_w, height: viewport_h },
             terminal: pane.terminal.clone(),
+            signals: pane.signals.clone(),
             input_chars: pane.input_chars.clone(),
             custom_title: pane.custom_title.clone(),
             fg_process: pane.fg_process.clone(),
@@ -243,7 +244,7 @@ impl LayerRenderer {
         // Same order as Kova.app's frame: the sync state is read once, the
         // dirty flag consumed only now that a drawable is in hand.
         let in_sync = PaneRenderer::in_sync_window(&pane);
-        let dirty = !in_sync && pane.terminal.read().dirty.swap(false, Ordering::Relaxed);
+        let dirty = !in_sync && pane.signals.dirty.swap(false, Ordering::Relaxed);
 
         let mut shared = self.shared.borrow_mut();
         let SharedRender { ctx, style, .. } = &mut *shared;
@@ -277,7 +278,6 @@ impl LayerRenderer {
                 self.pane = PaneRenderer::default();
             }
         }
-        ctx.sync_atlas_size();
 
         let verts: &[Vertex] = if extras.filter.is_some() { &overlay } else { self.pane.vertices() };
         let viewport = [viewport_w, viewport_h];
@@ -335,9 +335,9 @@ impl LayerRenderer {
             unsafe {
                 encoder.setVertexBuffer_offset_atIndex(Some(vertex_buf), 0, 0);
                 encoder.setVertexBuffer_offset_atIndex(Some(&self.viewport_buf), 0, 1);
-                encoder.setVertexBuffer_offset_atIndex(Some(&ctx.atlas_size_buf), 0, 2);
                 encoder.setFragmentTexture_atIndex(Some(&*ctx.atlas.texture), 0);
             }
+            ctx.bind_atlas_size(&encoder);
             encoder.setScissorRect(MTLScissorRect {
                 x: 0,
                 y: 0,

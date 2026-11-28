@@ -158,7 +158,7 @@ fn restore_ui(pane: &Pane, sp: &SavedPane) {
             };
             pane.dock.set(Some(crate::pane::Dock { side, size: view.size }));
         }
-        *pane.ui_view.borrow_mut() = Some(view.clone());
+        pane.set_ui_view(Some(view.clone()));
     }
 }
 

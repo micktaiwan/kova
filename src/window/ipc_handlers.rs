@@ -585,7 +585,7 @@ impl KovaView {
             tabs.iter().find_map(|t| t.pane(pane_id)).map(|pane| pane.pause())
         };
         if outcome.is_some() {
-            self.mark_dirty();
+            self.request_frame();
         }
         outcome
     }
@@ -650,7 +650,7 @@ impl KovaView {
         };
         tabs[tab_idx].color = color;
         drop(tabs);
-        self.mark_dirty();
+        self.request_frame();
         log::info!("IPC: set tab color for pane {}", pane_id);
         true
     }
@@ -880,7 +880,7 @@ impl KovaView {
                 pane.clear_awaiting();
             }
             log::info!("IPC: pane {} waiting={}", pane_id, waiting);
-            self.mark_dirty();
+            self.request_frame();
             return true;
         }
         false
@@ -897,7 +897,7 @@ impl KovaView {
             pane.is_some()
         };
         if found {
-            self.mark_dirty();
+            self.request_frame();
             // An open switcher would otherwise keep this pane's row as it was.
             self.refresh_open_pane_switcher();
         }

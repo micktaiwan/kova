@@ -23,7 +23,6 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
@@ -32,7 +31,6 @@ const MAX_ANCESTRY_DEPTH: usize = 3;
 
 /// `for_shell` is asked once per pane and per tick; same cache length as the
 /// other agents.
-const CACHE_TTL: Duration = Duration::from_secs(1);
 
 /// Name `argv[0]` reports for the CLI.
 const PROCESS_NAME: &str = "omp";
@@ -51,8 +49,6 @@ pub struct Session {
     pub name: Option<String>,
 }
 
-/// The process scan's last answer, valid for `CACHE_TTL`.
-static CACHE: Mutex<Option<(Instant, HashMap<u32, Session>)>> = Mutex::new(None);
 
 /// Conversation ids learned when the writer was not visible, kept per process:
 /// `pid → (process start, session id)`. The start time guards against PID reuse.
@@ -584,13 +580,14 @@ fn process_name(pid: u32) -> Option<String> {
 }
 
 /// Map "ancestor PID → omp session" over the live omp processes.
-fn scan_uncached() -> HashMap<u32, Session> {
+pub(crate) fn scan_pids(pids: &[u32]) -> HashMap<u32, Session> {
     let mut map: HashMap<u32, (usize, Session)> = HashMap::new();
     let own_pid = std::process::id();
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
 
-    let pids: Vec<u32> = live_pids()
-        .into_iter()
+    let pids: Vec<u32> = pids
+        .iter()
+        .copied()
         .filter(|&pid| process_name(pid).is_some_and(|name| name == PROCESS_NAME))
         .collect();
     {
@@ -638,49 +635,14 @@ fn scan_uncached() -> HashMap<u32, Session> {
         .collect()
 }
 
-/// The omp session running under `shell_pid`, if any.
-pub fn for_shell(shell_pid: u32) -> Option<Session> {
-    let mut cache = CACHE.lock();
-    let fresh = cache
-        .as_ref()
-        .is_some_and(|(at, _)| at.elapsed() < CACHE_TTL);
-    if !fresh {
-        *cache = Some((Instant::now(), scan_uncached()));
-    }
-    let mut guard = cache
-        .as_ref()
-        .and_then(|(_, map)| map.get(&shell_pid).cloned());
-    if guard.is_none() {
-        guard = detect(shell_pid);
-    }
-    guard
-}
-
-/// Look for omp under `shell_pid` without the cache.
-fn detect(shell_pid: u32) -> Option<Session> {
+/// Look for omp among `descendants` (`pi_session::shell_descendants`),
+/// without the scan. The first match decides, as the walk it replaces did.
+pub(crate) fn detect(descendants: &[(u32, Vec<u8>)]) -> Option<Session> {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-    let mut frontier = crate::pi_session::children_of(shell_pid);
-    for _ in 0..2 {
-        let mut next = Vec::new();
-        for pid in frontier {
-            let Some(blob) = crate::pi_session::args_and_env_of(pid) else {
-                continue;
-            };
-            if is_omp_process(&blob) {
-                let info = crate::pi_session::bsd_info(pid)?;
-                let cwd = crate::pi_session::cwd_of(pid)?;
-                return session_of(pid, info.pbi_start_tvsec, &cwd, &home);
-            }
-            next.extend(crate::pi_session::children_of(pid));
-        }
-        frontier = next;
-    }
-    None
-}
-
-/// Every PID alive right now.
-fn live_pids() -> Vec<u32> {
-    crate::pi_session::live_pids()
+    let (pid, _) = descendants.iter().find(|(_, blob)| is_omp_process(blob))?;
+    let info = crate::pi_session::bsd_info(*pid)?;
+    let cwd = crate::pi_session::cwd_of(*pid)?;
+    session_of(*pid, info.pbi_start_tvsec, &cwd, &home)
 }
 
 /// The command line that reopens `session_id`, keeping the other flags the pane
@@ -749,6 +711,7 @@ fn strip_session_flags(cmd: &str) -> Vec<String> {
     }
     out
 }
+
 
 #[cfg(test)]
 mod tests {
@@ -1063,7 +1026,7 @@ mod tests {
             .ok()
             .and_then(|value| value.parse().ok())
         {
-            let from_shell = for_shell(shell).expect("the pane shell reaches the session");
+            let from_shell = scan_pids(&crate::pi_session::live_pids()).remove(&shell).expect("the pane shell reaches the session");
             assert_eq!(from_shell.id, session.id);
             println!(
                 "shell {} → {} ({:?})",

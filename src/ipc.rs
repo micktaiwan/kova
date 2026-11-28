@@ -183,6 +183,10 @@ pub enum IpcCommand {
     /// Read the auto-pause settings (`crate::auto_pause`), or set either or
     /// both and save them to `config.toml`. Kova.app only.
     AutoPause { enabled: Option<bool>, hours: Option<f64> },
+    /// Read the frame counters (`crate::renderer::frame_stats`): tick and
+    /// frame timings, frames presented or skipped by cause, panes rebuilt,
+    /// vertex bytes copied. `reset` zeroes them after the read.
+    FrameStats { reset: bool },
     /// Turn this connection into an event stream for the given topics.
     /// The main thread answers with a snapshot of the current state; every
     /// change after that is pushed as its own line. See `topic`.
@@ -752,6 +756,7 @@ fn allowed_fields(cmd: &str) -> Option<&'static [&'static str]> {
         "clear-anchors" => &[],
         "reload-config" => &[],
         "auto-pause" => &["enabled", "hours"],
+        "frame-stats" => &["reset"],
         "subscribe" => &["events"],
         "ask" => &["question"],
         "list-asks" => &[],
@@ -1217,6 +1222,11 @@ pub(crate) fn parse_command(line: &str) -> Result<IpcCommand, String> {
         }
         "clear-anchors" => Ok(IpcCommand::ClearAnchors),
         "reload-config" => Ok(IpcCommand::ReloadConfig),
+        "frame-stats" => match v.get("reset") {
+            None | Some(serde_json::Value::Null) => Ok(IpcCommand::FrameStats { reset: false }),
+            Some(serde_json::Value::Bool(b)) => Ok(IpcCommand::FrameStats { reset: *b }),
+            Some(_) => Err("'reset' must be a boolean".to_string()),
+        },
         "auto-pause" => {
             let enabled = match v.get("enabled") {
                 None | Some(serde_json::Value::Null) => None,

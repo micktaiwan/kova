@@ -13,6 +13,10 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::{self, NonNull};
 
+/// The code points `draw_builtin_glyph` may draw (box drawing U+2500-257F,
+/// block elements U+2580-259F); it answers false for anything else.
+const BUILTIN_RANGE: std::ops::RangeInclusive<char> = '\u{2500}'..='\u{259F}';
+
 #[derive(Copy, Clone, Debug)]
 pub struct GlyphInfo {
     pub x: u32,
@@ -24,7 +28,12 @@ pub struct GlyphInfo {
 
 pub struct GlyphAtlas {
     pub texture: Retained<ProtocolObject<dyn MTLTexture>>,
+    /// Always written through `insert_glyph` / `clear_glyphs`, which keep
+    /// `ascii` in step.
     pub glyphs: HashMap<char, GlyphInfo>,
+    /// The ASCII entries of `glyphs`, indexed by code point: the lookup a
+    /// pane build makes for nearly every cell, without hashing.
+    ascii: [Option<GlyphInfo>; 128],
     /// Multi-codepoint grapheme cluster glyphs (flags, ZWJ sequences, skin tones)
     pub cluster_glyphs: HashMap<Box<str>, GlyphInfo>,
     pub cell_width: f32,
@@ -35,8 +44,8 @@ pub struct GlyphAtlas {
     atlas_buf: Vec<u8>,
     next_x: u32,
     next_y: u32,
-    /// Bumped whenever existing glyph positions/UVs become invalid (atlas
-    /// growth changes normalized UV denominators; evict_all moves glyphs).
+    /// Bumped whenever existing glyph positions become invalid (`evict_all`
+    /// moves glyphs). Growing keeps them: vertices hold atlas pixels.
     /// The renderer compares generations around its vertex-build loop and
     /// rebuilds when it changed mid-frame.
     pub generation: u64,
@@ -401,9 +410,16 @@ impl GlyphAtlas {
             None => log::info!("No italic face for '{}', using synthetic shear", actual_font_name),
         }
 
+        let mut ascii = [None; 128];
+        for (&c, info) in &glyphs {
+            if (c as u32) < 128 {
+                ascii[c as usize] = Some(*info);
+            }
+        }
         let mut atlas = GlyphAtlas {
             texture,
             glyphs,
+            ascii,
             cluster_glyphs: HashMap::new(),
             italic_font,
             italic_glyphs: HashMap::new(),
@@ -454,7 +470,7 @@ impl GlyphAtlas {
         self.descent = descent;
         self.atlas_width = atlas_w;
         self.atlas_height = atlas_h;
-        self.glyphs.clear();
+        self.clear_glyphs();
         self.cluster_glyphs.clear();
         self.italic_glyphs.clear();
         self.italic_font = None;
@@ -463,7 +479,7 @@ impl GlyphAtlas {
     /// Test-only: register a glyph without rasterizing anything.
     #[cfg(test)]
     pub fn fake_glyph(&mut self, c: char, info: GlyphInfo) {
-        self.glyphs.insert(c, info);
+        self.insert_glyph(c, info);
     }
 
     /// Test-only: register a cluster glyph without rasterizing anything.
@@ -473,7 +489,23 @@ impl GlyphAtlas {
     }
 
     pub fn glyph(&self, c: char) -> Option<&GlyphInfo> {
-        self.glyphs.get(&c)
+        if (c as u32) < 128 {
+            self.ascii[c as usize].as_ref()
+        } else {
+            self.glyphs.get(&c)
+        }
+    }
+
+    fn insert_glyph(&mut self, c: char, info: GlyphInfo) {
+        if (c as u32) < 128 {
+            self.ascii[c as usize] = Some(info);
+        }
+        self.glyphs.insert(c, info);
+    }
+
+    fn clear_glyphs(&mut self) {
+        self.glyphs.clear();
+        self.ascii = [None; 128];
     }
 
     /// Whether a real italic face is available (else the renderer shears).
@@ -623,8 +655,10 @@ impl GlyphAtlas {
                     CFRange { location: 0, length: cf_str.length() },
                 )
             };
-            let fallback_name = unsafe { fallback.display_name() };
-            log::trace!("  fallback font: {:?}", fallback_name);
+            if log::log_enabled!(log::Level::Trace) {
+                let fallback_name = unsafe { fallback.display_name() };
+                log::trace!("  fallback font: {:?}", fallback_name);
+            }
             self.fallback_fonts.insert(c, fallback);
         }
 
@@ -649,6 +683,7 @@ impl GlyphAtlas {
     }
 
     /// Draw a block element or box-drawing character directly into a bitmap buffer.
+    /// Handles nothing outside `BUILTIN_RANGE`.
     /// Returns true if the character was handled, false otherwise.
     fn draw_builtin_glyph(c: char, buf: &mut [u8], w: usize, h: usize) -> bool {
         let bpr = w * 4;
@@ -970,11 +1005,14 @@ impl GlyphAtlas {
         let bmp_w = (self.cell_width * width_cells as f32).ceil() as usize;
         let bmp_h = self.cell_height.ceil() as usize;
         let bmp_bpr = bmp_w * 4;
-        let mut builtin_buf = vec![0u8; bmp_bpr * bmp_h];
-
-        if Self::draw_builtin_glyph(c, &mut builtin_buf, bmp_w, bmp_h) {
-            log::trace!("builtin glyph for '{}' U+{:04X}", c, c as u32);
-            return self.insert_bitmap(c, &builtin_buf, bmp_w, bmp_h, false);
+        // Every character `draw_builtin_glyph` draws sits in the box-drawing
+        // and block-element blocks: only those pay for its bitmap.
+        if BUILTIN_RANGE.contains(&c) {
+            let mut builtin_buf = vec![0u8; bmp_bpr * bmp_h];
+            if Self::draw_builtin_glyph(c, &mut builtin_buf, bmp_w, bmp_h) {
+                log::trace!("builtin glyph for '{}' U+{:04X}", c, c as u32);
+                return self.insert_bitmap(c, &builtin_buf, bmp_w, bmp_h, false);
+            }
         }
 
         let (glyph_id, draw_font) = self.resolve_glyph(c)?;
@@ -1026,9 +1064,11 @@ impl GlyphAtlas {
             }
         }
 
-        // Debug: count non-zero pixels
-        let nonzero = bmp_buf.iter().filter(|&&b| b != 0).count();
-        log::trace!("rasterize '{}' U+{:04X}: bmp {}x{}, nonzero_bytes={}, width_cells={}, is_color={}", c, c as u32, bmp_w, bmp_h, nonzero, width_cells, is_color);
+        // Debug: count non-zero pixels, only when the trace line is written.
+        if log::log_enabled!(log::Level::Trace) {
+            let nonzero = bmp_buf.iter().filter(|&&b| b != 0).count();
+            log::trace!("rasterize '{}' U+{:04X}: bmp {}x{}, nonzero_bytes={}, width_cells={}, is_color={}", c, c as u32, bmp_w, bmp_h, nonzero, width_cells, is_color);
+        }
 
         self.insert_bitmap(c, &bmp_buf, bmp_w, bmp_h, is_color)
     }
@@ -1202,8 +1242,10 @@ impl GlyphAtlas {
             }
         }
 
-        let nonzero = bmp_buf.iter().filter(|&&b| b != 0).count();
-        log::trace!("rasterize_cluster '{}': bmp {}x{}, nonzero_bytes={}, width_cells={}", cluster, bmp_w, bmp_h, nonzero, width_cells);
+        if log::log_enabled!(log::Level::Trace) {
+            let nonzero = bmp_buf.iter().filter(|&&b| b != 0).count();
+            log::trace!("rasterize_cluster '{}': bmp {}x{}, nonzero_bytes={}, width_cells={}", cluster, bmp_w, bmp_h, nonzero, width_cells);
+        }
 
         let info = self.insert_bitmap_raw(&bmp_buf, bmp_w, bmp_h, is_color)?;
         self.cluster_glyphs.insert(cluster.into(), info);
@@ -1213,7 +1255,7 @@ impl GlyphAtlas {
     /// Insert a rendered bitmap into the atlas and return glyph info.
     fn insert_bitmap(&mut self, c: char, bmp_buf: &[u8], bmp_w: usize, bmp_h: usize, is_color: bool) -> Option<GlyphInfo> {
         let info = self.insert_bitmap_raw(bmp_buf, bmp_w, bmp_h, is_color)?;
-        self.glyphs.insert(c, info);
+        self.insert_glyph(c, info);
         log::trace!("Rasterized '{}' (U+{:04X}) into atlas", c, c as u32);
         Some(info)
     }
@@ -1363,7 +1405,9 @@ impl GlyphAtlas {
 
         self.atlas_height = new_height;
         self.texture = new_texture;
-        self.generation += 1;
+        // Every glyph keeps its place and vertices carry atlas pixels (the
+        // shader divides by the size of the frame it draws): nothing built
+        // before the grow is stale, so `generation` stays.
         log::info!("Atlas grew to {}x{}", self.atlas_width, self.atlas_height);
         true
     }
@@ -1376,7 +1420,7 @@ impl GlyphAtlas {
             self.atlas_width, self.atlas_height,
             self.glyphs.len(), self.cluster_glyphs.len(), self.overlay_glyphs.len()
         );
-        self.glyphs.clear();
+        self.clear_glyphs();
         self.cluster_glyphs.clear();
         self.italic_glyphs.clear();
         self.overlay_glyphs.clear();
@@ -1395,5 +1439,30 @@ impl GlyphAtlas {
     /// Atlas texture dimensions.
     pub fn texture_size(&self) -> (u32, u32) {
         (self.atlas_width, self.atlas_height)
+    }
+}
+
+#[cfg(test)]
+mod builtin_range_tests {
+    use super::*;
+
+    /// The guard in `rasterize_char` skips the built-in drawer outside
+    /// `BUILTIN_RANGE`: proof that it never declines a character the drawer
+    /// would have drawn.
+    #[test]
+    fn nothing_outside_the_builtin_range_is_drawn_by_the_builtin_drawer() {
+        let (w, h) = (10, 20);
+        let mut buf = vec![0u8; w * 4 * h];
+        let mut drawn_inside = 0;
+        for code in (0u32..0x3_0000).chain(0xE000..0xF900) {
+            let Some(c) = char::from_u32(code) else { continue };
+            let drawn = GlyphAtlas::draw_builtin_glyph(c, &mut buf, w, h);
+            if BUILTIN_RANGE.contains(&c) {
+                drawn_inside += drawn as usize;
+            } else {
+                assert!(!drawn, "U+{code:04X} is drawn but outside the range");
+            }
+        }
+        assert!(drawn_inside > 50, "the range does hold the built-in glyphs ({drawn_inside})");
     }
 }

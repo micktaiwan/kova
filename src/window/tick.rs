@@ -75,6 +75,13 @@ fn loading_progress(ready: u32, fixed_total: u32, deferred_remaining: u32) -> Op
     (ready < fixed_total || deferred_remaining > 0).then_some((ready, fixed_total))
 }
 
+/// Whether the pane at `position` (in tab, then pane order) has its git
+/// branch refreshed on tick `tick` of each `interval`-tick cycle: every pane
+/// once per cycle, the panes spread evenly over the ticks.
+fn git_polled_on(position: u32, tick: u32, interval: u32) -> bool {
+    position % interval == tick % interval
+}
+
 /// Everything the frame's panes contribute to `render_panes`, gathered in one
 /// pass over the active tab so the borrow on the tab list is taken once.
 struct FramePanes {
@@ -151,6 +158,13 @@ impl KovaView {
     /// pane reaping, rendering, focus reporting, and window title updates.
     /// Returns `false` if the window has no tabs left and should be closed.
     pub fn tick(&self) -> bool {
+        let started = std::time::Instant::now();
+        let alive = self.tick_inner();
+        crate::renderer::frame_stats::record_tick(started.elapsed().as_nanos() as u64);
+        alive
+    }
+
+    fn tick_inner(&self) -> bool {
         let ivars = self.ivars();
         if ivars.closing.get() {
             return false;
@@ -265,10 +279,8 @@ impl KovaView {
         // pane's content changed: the matches hold absolute line indices that
         // shift as output trims the scrollback or a resize reflows it.
         self.refresh_filter_matches();
-        let filter_data = {
-            let filter = ivars.filter.borrow();
-            filter.as_ref().map(|f| f.render_data())
-        };
+        let filter_guard = ivars.filter.borrow();
+        let filter_data = filter_guard.as_ref().map(|f| f.render_data());
 
         // Compute left_inset from traffic light buttons
         let left_inset = {
@@ -403,21 +415,10 @@ impl KovaView {
         // Build tab/pane switcher render data (one entry per column)
         let ps_guard = ivars.pane_switcher.borrow();
         // Each box is drawn in its subject's color: by tab and name for a
-        // header, by pane for a member. Read only while Cmd+P is open.
-        let mut header_colors: std::collections::HashMap<(crate::pane::TabId, String), usize> = std::collections::HashMap::new();
-        let mut member_colors: std::collections::HashMap<PaneId, usize> = std::collections::HashMap::new();
-        if ps_guard.is_some() {
-            for t in ivars.tabs.borrow().iter() {
-                for (name, color) in &t.subject_colors {
-                    header_colors.insert((t.id, name.clone()), *color);
-                }
-                t.for_each_pane(&mut |p| {
-                    if let Some(color) = p.subject.as_deref().and_then(|n| t.subject_color(n)) {
-                        member_colors.insert(p.id, color);
-                    }
-                });
-            }
-        }
+        // header, by pane for a member, read when the list opened.
+        let empty_colors = super::switcher::SubjectColors::default();
+        let colors = ps_guard.as_ref().map_or(&empty_colors, |s| &s.subject_colors);
+        let (header_colors, member_colors) = (&colors.headers, &colors.members);
         let ps_cols_rows: Vec<Vec<crate::renderer::PaneSwitcherRowRender>> = ps_guard.as_ref()
             .map(|state| state.columns.iter().map(|col| col.iter().map(|r| match r {
                 SwitcherRow::TabHeader(t) => crate::renderer::PaneSwitcherRowRender { text: t.as_str(), is_header: true, has_bell: false, has_completion: false, minimized: false, working: false, background: false, process: None, bookmarked: false, anchored: false, raf_todo: None, raf_idea: None, subject_header: false, in_subject: false, box_top: false, box_bottom: false, subject_color: None },
@@ -541,7 +542,10 @@ impl KovaView {
         }
 
         r.subject_strip = subject_strip;
-        r.render_panes(&layer, &pane_data, &separators, &tab_titles, filter_data.as_ref(), left_inset, hidden_left, hidden_right, focused_column, total_columns, active_tab, total_tabs, &active_tab_name, working_agents, unread_panes, sleeping_panes, minimized_counts, show_help, show_mem_report, rp_data.as_ref(), stw_data.as_ref(), sp_data.as_ref(), ps_data.as_ref(), help_hint_remaining, keys_config);
+        let drawn = r.render_panes(&layer, &pane_data, &separators, &tab_titles, filter_data.as_ref(), left_inset, hidden_left, hidden_right, focused_column, total_columns, active_tab, total_tabs, &active_tab_name, working_agents, unread_panes, sleeping_panes, minimized_counts, show_help, show_mem_report, rp_data.as_ref(), stw_data.as_ref(), sp_data.as_ref(), ps_data.as_ref(), help_hint_remaining, keys_config, self.frame_requested());
+        if drawn.is_some() {
+            self.clear_frame_request();
+        }
         true
     }
 
@@ -673,20 +677,24 @@ impl KovaView {
     }
 
     /// Refresh the git branch shown in every pane's status bar, on its own
-    /// slower cadence than the frame.
+    /// slower cadence than the frame: each pane once per `git_poll_interval`
+    /// ticks (2 s), spread over the ticks rather than all panes of all tabs
+    /// in one of them — each refresh walks the directory tree up to `.git`,
+    /// and a tick that did it for every pane landed inside a frame.
     fn poll_git_branches(&self) {
         let ivars = self.ivars();
-        let git_poll_interval = ivars.git_poll_interval.get();
-        let count = ivars.git_poll_counter.get() + 1;
-        ivars.git_poll_counter.set(count);
-        if count >= git_poll_interval {
-            ivars.git_poll_counter.set(0);
-            let tabs = ivars.tabs.borrow();
-            for tab in tabs.iter() {
-                tab.for_each_pane(&mut |pane| {
+        let interval = ivars.git_poll_interval.get().max(1);
+        let tick = ivars.git_poll_counter.get();
+        ivars.git_poll_counter.set((tick + 1) % interval);
+        let tabs = ivars.tabs.borrow();
+        let mut position = 0u32;
+        for tab in tabs.iter() {
+            tab.for_each_pane(&mut |pane| {
+                if git_polled_on(position, tick, interval) {
                     pane.refresh_git_branch();
-                });
-            }
+                }
+                position += 1;
+            });
         }
     }
 
@@ -865,9 +873,11 @@ impl KovaView {
                     let is_focused = pane.id == focused_id;
                     let term = pane.terminal.read();
                     let (completed, has_bell) = pane_attention(&term, is_focused && window_focused);
+                    let signals = term.signals();
                     drop(term);
                     pane_data.push(crate::renderer::PaneRenderData {
                         terminal: pane.terminal.clone(),
+                        signals,
                         viewport: vp,
                         shell_ready: pane.is_ready(),
                         is_focused,
@@ -1125,6 +1135,27 @@ impl KovaView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_pane_has_its_git_branch_polled_once_per_cycle() {
+        let interval = 120;
+        for panes in [1u32, 7, 120, 300] {
+            let mut polls = vec![0u32; panes as usize];
+            let mut busiest_tick = 0;
+            for tick in 0..interval {
+                let n = (0..panes).filter(|&p| git_polled_on(p, tick, interval)).count();
+                busiest_tick = busiest_tick.max(n);
+                for p in 0..panes {
+                    if git_polled_on(p, tick, interval) {
+                        polls[p as usize] += 1;
+                    }
+                }
+            }
+            assert!(polls.iter().all(|&n| n == 1), "{panes} panes: {polls:?}");
+            // Before: every pane in one tick. Now at most ceil(panes/interval).
+            assert_eq!(busiest_tick as u32, panes.div_ceil(interval));
+        }
+    }
 
     #[test]
     fn closing_background_tabs_preserves_the_selected_tab() {

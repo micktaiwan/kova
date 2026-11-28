@@ -76,6 +76,17 @@ impl CursorBlink {
     }
 }
 
+#[cfg(test)]
+impl CursorBlink {
+    /// Test-only: move the blink's origin `by` into the past, as if that much
+    /// time had gone by since the cursor last moved.
+    pub(super) fn rewind(&mut self, by: std::time::Duration) {
+        if let Some(o) = self.origin.as_mut() {
+            *o -= by;
+        }
+    }
+}
+
 /// The frame a sample `elapsed_nanos` after frame 1 falls on, at `fps` ticks
 /// per second: 1 + round(elapsed × fps). Integer arithmetic, so the boundary
 /// between two frames does not depend on float rounding.

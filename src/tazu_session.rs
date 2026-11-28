@@ -14,15 +14,12 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 
-use parking_lot::Mutex;
 
 /// How far up the process tree to look for the pane's shell.
 const MAX_ANCESTRY_DEPTH: usize = 3;
 
 /// `for_shell` is asked once per pane and per tick; same cache length as the other agents.
-const CACHE_TTL: Duration = Duration::from_secs(1);
 
 /// `PROC_PIDFDVNODEPATHINFO`, from `sys/proc_info.h`; absent from `libc`.
 const PROC_PIDFDVNODEPATHINFO: libc::c_int = 2;
@@ -43,8 +40,6 @@ pub struct Session {
     pub name: Option<String>,
 }
 
-/// The process scan's last answer, valid for `CACHE_TTL`.
-static CACHE: Mutex<Option<(Instant, HashMap<u32, Session>)>> = Mutex::new(None);
 
 /// `sys/proc_info.h`'s `struct proc_fileinfo`, absent from `libc`.
 #[repr(C)]
@@ -263,11 +258,12 @@ fn process_name(pid: u32) -> Option<String> {
 }
 
 /// Map "ancestor PID → tazu session" over the live tazu processes.
-fn scan_uncached() -> HashMap<u32, Session> {
+pub(crate) fn scan_pids(pids: &[u32]) -> HashMap<u32, Session> {
     let mut map: HashMap<u32, (usize, Session)> = HashMap::new();
     let own_pid = std::process::id();
-    let pids: Vec<u32> = crate::pi_session::live_pids()
-        .into_iter()
+    let pids: Vec<u32> = pids
+        .iter()
+        .copied()
         .filter(|&pid| {
             process_name(pid).is_some_and(|name| name.to_ascii_lowercase().starts_with("python"))
         })
@@ -300,20 +296,6 @@ fn scan_uncached() -> HashMap<u32, Session> {
     map.into_iter()
         .map(|(pid, (_, session))| (pid, session))
         .collect()
-}
-
-/// Tazu session running under `shell_pid`, if any.
-pub fn for_shell(shell_pid: u32) -> Option<Session> {
-    let mut cache = CACHE.lock();
-    let fresh = cache
-        .as_ref()
-        .is_some_and(|(at, _)| at.elapsed() < CACHE_TTL);
-    if !fresh {
-        *cache = Some((Instant::now(), scan_uncached()));
-    }
-    cache
-        .as_ref()
-        .and_then(|(_, map)| map.get(&shell_pid).cloned())
 }
 
 /// True if `cmd` runs Tazu, and nothing but it.
@@ -391,6 +373,7 @@ pub fn resume_command(last_command: Option<&str>, session_id: &str) -> Option<St
     }
     Some(line.join(" "))
 }
+
 
 #[cfg(test)]
 mod tests {
@@ -486,7 +469,7 @@ mod tests {
     fn a_live_tazu_under_a_shell_is_found_with_its_conversation() {
         let shell: u32 = std::env::var("TAZU_TEST_SHELL_PID").unwrap().parse().unwrap();
         let expected = std::env::var("TAZU_TEST_SESSION_ID").unwrap();
-        let found = for_shell(shell).expect("a Tazu session under that shell");
+        let found = scan_pids(&crate::pi_session::live_pids()).remove(&shell).expect("a Tazu session under that shell");
         assert_eq!(found.id, expected);
         assert_eq!(found.name.as_deref(), std::env::var("TAZU_TEST_TITLE").ok().as_deref());
     }

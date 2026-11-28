@@ -64,6 +64,7 @@ objc2-metal = { version = "0.3", features = [
     "MTLVertexDescriptor",
     "MTLDepthStencil",
     "MTLSampler",
+    "block2",
 ] }
 objc2-quartz-core = { version = "0.3", features = ["CALayer", "CAMetalLayer"] }
 objc2-core-foundation = { version = "0.3", features = ["CFString", "CFDictionary", "CFNumber", "CFArray"] }

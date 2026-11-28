@@ -9,6 +9,7 @@ pub mod capi;
 pub mod config;
 pub mod session;
 
+mod agent_scan;
 mod agent_session;
 mod anchors;
 mod appkit_input;

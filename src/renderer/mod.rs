@@ -1,5 +1,10 @@
 mod blink;
 pub mod context;
+pub mod frame_decision;
+pub mod frame_stats;
+mod gpu_ring;
+#[cfg(test)]
+mod frame_tests;
 pub mod glyph_atlas;
 pub mod layer;
 pub mod pane_renderer;
@@ -167,7 +172,7 @@ pub struct SubjectSegment {
 }
 
 /// The subject strip of the active tab: where it sits and what it shows.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct SubjectStrip {
     pub y: f32,
     pub height: f32,
@@ -256,9 +261,11 @@ use crate::terminal::CursorShape;
 use crate::terminal::{Cell, FilterMatch, TerminalState};
 
 /// Data passed to the renderer for drawing filter overlay.
-pub struct FilterRenderData {
+pub struct FilterRenderData<'a> {
     pub query: String,
-    pub matches: Vec<FilterMatch>,
+    /// Borrowed from the filter's state: the list can hold every line of a
+    /// full scrollback, and only the visible rows of it are drawn.
+    pub matches: &'a [FilterMatch],
     /// The match ↑/↓ picked in the list: painted as the selected row, and the
     /// one Enter jumps to.
     pub selected: usize,
@@ -637,6 +644,9 @@ fn switcher_row_split(
 /// Per-pane data passed from window to renderer.
 pub struct PaneRenderData {
     pub terminal: Arc<RwLock<TerminalState>>,
+    /// The terminal's dirty flag, cursor epoch and sync state, read by the
+    /// skip test without the terminal's lock (`TerminalState::signals`).
+    pub signals: crate::terminal::TermSignals,
     pub viewport: PaneViewport,
     pub shell_ready: bool,
     pub is_focused: bool,
@@ -687,7 +697,42 @@ impl PaneViewport {
     }
 }
 
-const INITIAL_VERTEX_BYTES: usize = 8 * 1024 * 1024; // 8MB
+/// A Metal vertex buffer in shared storage, as a `gpu_ring` slot.
+pub(super) struct MetalStore(Retained<ProtocolObject<dyn MTLBuffer>>);
+
+impl MetalStore {
+    fn new(device: &ProtocolObject<dyn MTLDevice>, bytes: usize) -> Self {
+        MetalStore(
+            device
+                .newBufferWithLength_options(
+                    bytes,
+                    MTLResourceOptions(
+                        MTLResourceOptions::CPUCacheModeDefaultCache.0 | MTLResourceOptions::StorageModeShared.0,
+                    ),
+                )
+                .expect("failed to allocate vertex buffer"),
+        )
+    }
+}
+
+impl gpu_ring::VertexStore for MetalStore {
+    fn capacity_bytes(&self) -> usize {
+        self.0.length()
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        // SAFETY: the ring only writes data that fits the buffer, and never
+        // into a buffer a frame in flight still reads.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.0.contents().as_ptr() as *mut u8, bytes.len())
+        };
+    }
+}
+
+/// The bytes of a vertex list, as uploaded to the GPU.
+fn vertex_bytes(v: &[Vertex]) -> &[u8] {
+    // SAFETY: `Vertex` is `repr(C)` plain f32 data, no padding.
+    unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
+}
 
 /// Kova's window renderer: one per window, the host of that window's panes.
 /// Owns the shared `RenderContext`, one `PaneRenderer` per pane, the drawable
@@ -701,12 +746,25 @@ pub struct Renderer {
     style: PaneStyle,
     // Pre-allocated buffers
     viewport_buf: Retained<ProtocolObject<dyn MTLBuffer>>,
-    vertex_bufs: [Retained<ProtocolObject<dyn MTLBuffer>>; 2],
-    /// Capacity of each vertex buffer; per-Renderer because each window has
-    /// its own buffers (a process-global value would skip reallocation when
-    /// another window already grew, overflowing this window's buffers).
-    vertex_buf_capacity: usize,
-    vertex_buf_idx: usize,
+    /// Each drawn pane's GPU vertex buffers, with the build they hold
+    /// (`PaneRenderer::build_id`): uploaded only when the pane was rebuilt.
+    pane_gpu: std::collections::HashMap<u32, (u64, gpu_ring::GpuRing<MetalStore>)>,
+    /// The bars' and overlays' GPU vertex buffers, written every drawn frame.
+    overlay_gpu: gpu_ring::GpuRing<MetalStore>,
+    /// Serial of the last frame committed, and the last one the GPU finished
+    /// (set by the command buffer's completion handler, on its own thread).
+    frame_serial: u64,
+    gpu_completed: Arc<std::sync::atomic::AtomicU64>,
+    /// Pane vertex bytes uploaded by the last drawn frame (tests).
+    last_frame_pane_bytes: u64,
+    /// Test-only: the next `nextDrawable` is treated as having failed, which
+    /// a layer with no window never does.
+    #[cfg(test)]
+    refuse_next_drawable: bool,
+    /// Test-only: the vector the next `build_vertices` call recycles, as
+    /// `PaneRenderer::prepare` recycles a pane's previous build (benches).
+    #[cfg(test)]
+    test_scratch: Vec<Vertex>,
     last_viewport: [f32; 2],
     /// Phase of the focused pane's cursor blink, in real time.
     blink: CursorBlink,
@@ -779,12 +837,38 @@ pub struct Renderer {
     tooltip_visible: Option<ActiveTooltip>,
     /// Animation progress: 0 = hidden, TOOLTIP_ANIM_FRAMES = fully visible.
     tooltip_anim: u8,
+    /// Where the global bar's figures come from (`global_stats`); a fixed
+    /// source in tests.
+    stats_source: fn(u32) -> GlobalStats,
+    /// Wall-clock seconds for the clock and the 2-second figures; a fixed
+    /// source in tests.
+    clock_source: fn() -> u64,
+    /// The chrome inputs of the last drawn frame (`ChromeKey`).
+    last_chrome: Option<ChromeKey>,
+    /// The overlays' digest at the last drawn frame (`overlay_fingerprint`).
+    last_overlay: Option<u64>,
+    /// The bars' vertices of the last frame that built them (`BarsKey`).
+    bars_cache: Option<BarsCache>,
+    /// The overlay vertex list, kept between frames for its allocation.
+    overlay_scratch: Vec<Vertex>,
+    /// A frame was due but got no drawable: the next tick draws whatever
+    /// its inputs say (`FrameCause::Retry`).
+    retry_frame: bool,
 }
 
 /// Runs of consecutive cells sharing a background other than `default_bg`,
 /// as (first column, one past the last column, colour).
+#[cfg(test)]
 fn bg_runs(line: &[Cell], default_bg: [u8; 3]) -> Vec<(usize, usize, [u8; 3])> {
-    let mut runs: Vec<(usize, usize, [u8; 3])> = Vec::new();
+    let mut runs = Vec::new();
+    bg_runs_into(line, default_bg, &mut runs);
+    runs
+}
+
+/// `bg_runs` into a vector the caller keeps across rows (cleared first), so a
+/// pane build allocates it once instead of once per coloured row.
+fn bg_runs_into(line: &[Cell], default_bg: [u8; 3], runs: &mut Vec<(usize, usize, [u8; 3])>) {
+    runs.clear();
     for (col, cell) in line.iter().enumerate() {
         if cell.bg == default_bg {
             continue;
@@ -794,7 +878,192 @@ fn bg_runs(line: &[Cell], default_bg: [u8; 3]) -> Vec<(usize, usize, [u8; 3])> {
             _ => runs.push((col, col + 1, cell.bg)),
         }
     }
-    runs
+}
+
+/// Everything the tab bar, the subject strip and the global bar are drawn
+/// from: the chrome inputs, the help hint countdown, the clock and figures,
+/// the transient status text, the loading bar, the atlas they point into.
+/// The colors come from the config, and `apply_config` drops the cache.
+#[derive(Clone, PartialEq)]
+pub(super) struct BarsKey {
+    pub chrome: ChromeKey,
+    pub help_hint_remaining: u32,
+    pub has_keys: bool,
+    pub figures: [String; 4],
+    pub status_text: Option<String>,
+    pub loading: Option<(u32, u32)>,
+    pub atlas_generation: u64,
+}
+
+pub(super) struct BarsCache {
+    key: BarsKey,
+    verts: Vec<Vertex>,
+    zones: Vec<TooltipZone>,
+    minimized_counter_zone: Option<(f32, f32, f32, f32)>,
+}
+
+/// A digest of everything the overlays draw: the Ctrl+F filter (its visible
+/// rows only), the help, the memory report, the recent projects, send-to-
+/// window, the search palette and Cmd+P. Compared with the last drawn frame's:
+/// an overlay repaints when what it shows changed, not on every tick it is
+/// open, and whatever input path changed it needs no frame request of its own.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn overlay_fingerprint(
+    filter: Option<(&FilterRenderData<'_>, usize)>,
+    show_help: bool,
+    mem_report: Option<&[String]>,
+    recent_projects: Option<&RecentProjectsRenderData<'_>>,
+    send_to_window: Option<&SendToWindowRenderData<'_>>,
+    search_palette: Option<&SearchPaletteRenderData<'_>>,
+    pane_switcher: Option<&PaneSwitcherRenderData<'_>>,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    if let Some((f, max_visible)) = filter {
+        1u8.hash(&mut h);
+        f.query.hash(&mut h);
+        f.selected.hash(&mut h);
+        f.hint.hash(&mut h);
+        f.matches.len().hash(&mut h);
+        let scroll = filter_list_scroll(f.selected, max_visible);
+        for m in f.matches.iter().skip(scroll).take(max_visible) {
+            m.abs_line.hash(&mut h);
+            m.text.hash(&mut h);
+        }
+    }
+    if show_help {
+        2u8.hash(&mut h);
+    }
+    if let Some(lines) = mem_report {
+        3u8.hash(&mut h);
+        lines.hash(&mut h);
+    }
+    if let Some(rp) = recent_projects {
+        4u8.hash(&mut h);
+        (rp.query, rp.cursor, rp.total, rp.selected, rp.scroll).hash(&mut h);
+        for e in rp.entries {
+            (&e.title, e.color, &e.path, &e.time_ago, e.pane_count, e.invalid).hash(&mut h);
+        }
+    }
+    if let Some(stw) = send_to_window {
+        5u8.hash(&mut h);
+        (stw.title, stw.entries, stw.selected, stw.has_new_entry).hash(&mut h);
+    }
+    if let Some(sp) = search_palette {
+        6u8.hash(&mut h);
+        (sp.query, sp.cursor, sp.submitted_query, sp.searching, sp.selected, sp.scroll).hash(&mut h);
+        for r in sp.rows {
+            (r.text, r.is_header).hash(&mut h);
+        }
+    }
+    if let Some(ps) = pane_switcher {
+        7u8.hash(&mut h);
+        (ps.selected_col, ps.selected_row, ps.filtered, ps.show_bookmarks, &ps.memory_total).hash(&mut h);
+        for c in ps.columns {
+            c.scroll.hash(&mut h);
+            for r in c.rows {
+                (r.text, r.is_header, r.has_bell, r.has_completion, r.minimized, r.working, r.background).hash(&mut h);
+                (r.process, r.bookmarked, r.anchored, r.raf_todo, r.raf_idea).hash(&mut h);
+                (r.subject_header, r.in_subject, r.box_top, r.box_bottom, r.subject_color).hash(&mut h);
+            }
+        }
+    }
+    h.finish()
+}
+
+/// The global bar's figures: Kova's resident memory, the panes running a
+/// foreground job, the characters typed and printed since launch.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct GlobalStats {
+    pub rss: String,
+    pub procs: u32,
+    pub io: String,
+}
+
+/// The figures of the 2-second `epoch`, computed by the first window that
+/// asks in that epoch and shared by the others: the process count is one
+/// `tcgetpgrp` per PTY of the whole app, not something to repeat per window.
+fn global_stats(epoch: u32) -> GlobalStats {
+    static CACHE: std::sync::Mutex<Option<(u32, GlobalStats)>> = std::sync::Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap();
+    if let Some((e, stats)) = cache.as_ref() {
+        if *e == epoch {
+            return stats.clone();
+        }
+    }
+    let rss_mb = crate::get_rss_mb();
+    let total_in = crate::terminal::pty::GLOBAL_INPUT_CHARS.load(std::sync::atomic::Ordering::Relaxed);
+    let total_out = crate::terminal::pty::GLOBAL_PRINTABLE_CHARS.load(std::sync::atomic::Ordering::Relaxed);
+    let stats = GlobalStats {
+        rss: if rss_mb >= 0.0 { format!("{:.1}M", rss_mb) } else { String::new() },
+        procs: crate::terminal::pty::foreground_process_count(),
+        io: format!("↑{} ↓{}", format_count(total_in), format_count(total_out)),
+    };
+    *cache = Some((epoch, stats.clone()));
+    stats
+}
+
+/// Everything the window chrome (tab bar, global bar, subject strip,
+/// separators, attention banner, boundary flash) is drawn from, besides the
+/// clock and the memory figures which have their own flags. Compared with the
+/// last drawn frame's: the bars have no dirty flag of their own, and a change
+/// of a tab title or a counter must be drawn even when no pane moved.
+#[derive(Clone, Default, PartialEq)]
+pub(super) struct ChromeKey {
+    pub viewport: [f32; 2],
+    pub separators: Vec<(f32, f32, f32, f32)>,
+    pub tab_titles: Vec<(String, bool, Option<usize>, bool, bool, bool, bool)>,
+    pub tab_bar_left_inset: f32,
+    pub hidden: (usize, usize),
+    pub columns: (usize, usize),
+    pub tabs: (usize, usize),
+    pub active_tab_name: String,
+    pub counters: (usize, usize, usize),
+    pub minimized_counts: (usize, usize),
+    pub subject_strip: SubjectStrip,
+    pub pane_banner: Option<(String, [f32; 3])>,
+    pub boundary_flash: Option<(f32, f32, f32, f32, bool)>,
+}
+
+/// What the skip test needs from the panes' terminals: whether any shell is
+/// still loading, any pane inside a synchronized-output burst, any other pane
+/// dirty. Peeks the dirty flags, never consumes them.
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct PaneScan {
+    pub any_dirty: bool,
+    pub any_not_ready: bool,
+    /// Panes inside a synchronized-output burst, drawn from their cache.
+    /// The one read of the sync state for the frame: read twice, a burst
+    /// ending in between would leave a pane neither consumed nor deferred.
+    pub sync_panes: Vec<u32>,
+}
+
+/// Whether `rebuild_pane_draws` builds and draws `pane` this frame: not
+/// minimized, not scrolled entirely off the screen, not the focused pane under
+/// the Ctrl+F filter (which covers it). The others have their cache dropped.
+pub(super) fn pane_is_drawn(pane: &PaneRenderData, viewport_w: f32, has_filter: bool) -> bool {
+    !pane.minimized && !pane.viewport.off_screen(viewport_w) && !(pane.is_focused && has_filter)
+}
+
+/// Only the panes this frame draws count (`pane_is_drawn`): output in a
+/// minimized pane, one scrolled off screen or the one under the Ctrl+F filter
+/// shows nothing, and their cache is dropped anyway, so they are rebuilt when
+/// they come back.
+pub(super) fn scan_panes(panes: &[PaneRenderData], viewport_w: f32, has_filter: bool) -> PaneScan {
+    let mut scan = PaneScan::default();
+    for pane in panes.iter().filter(|p| pane_is_drawn(p, viewport_w, has_filter)) {
+        if !pane.shell_ready {
+            scan.any_not_ready = true;
+        }
+        if PaneRenderer::in_sync_window(pane) {
+            scan.sync_panes.push(pane.pane_id);
+            continue; // Don't consume dirty flag — pane will render later
+        }
+        if pane.signals.dirty.load(std::sync::atomic::Ordering::Relaxed) {
+            scan.any_dirty = true;
+        }
+    }
+    scan
 }
 
 /// Width, in cells, of the switcher's hint line: each pair is drawn as
@@ -819,18 +1088,6 @@ impl Renderer {
     ) -> Self {
         let ctx = RenderContext::new(device, layer.pixelFormat(), scale, config);
 
-        let make_vertex_buf = || {
-            device
-                .newBufferWithLength_options(
-                    INITIAL_VERTEX_BYTES,
-                    MTLResourceOptions(
-                        MTLResourceOptions::CPUCacheModeDefaultCache.0
-                            | MTLResourceOptions::StorageModeShared.0,
-                    ),
-                )
-                .expect("failed to allocate vertex buffer")
-        };
-
         let viewport = [0.0f32; 2];
         let viewport_buf = unsafe {
             device.newBufferWithBytes_length_options(
@@ -845,9 +1102,15 @@ impl Renderer {
             ctx,
             style: PaneStyle::from_config(config),
             viewport_buf,
-            vertex_bufs: [make_vertex_buf(), make_vertex_buf()],
-            vertex_buf_capacity: INITIAL_VERTEX_BYTES,
-            vertex_buf_idx: 0,
+            pane_gpu: std::collections::HashMap::new(),
+            overlay_gpu: gpu_ring::GpuRing::default(),
+            frame_serial: 0,
+            gpu_completed: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            last_frame_pane_bytes: 0,
+            #[cfg(test)]
+            refuse_next_drawable: false,
+            #[cfg(test)]
+            test_scratch: Vec::new(),
             last_viewport: [0.0; 2],
             blink: CursorBlink::new(),
             cursor_blink_frames: config.terminal.cursor_blink_frames,
@@ -886,6 +1149,15 @@ impl Renderer {
             active_tooltip: None,
             tooltip_visible: None,
             tooltip_anim: 0,
+            stats_source: global_stats,
+            clock_source: || {
+                SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs()
+            },
+            last_chrome: None,
+            last_overlay: None,
+            bars_cache: None,
+            overlay_scratch: Vec::new(),
+            retry_frame: false,
         }
     }
 
@@ -905,8 +1177,9 @@ impl Renderer {
         self.tab_bar_active_bg = config.tab_bar.active_bg;
         self.switcher_selected_bg = config.switcher.selected_bg;
         // Every pane's vertices carry the old colors; drop the cache so the
-        // next frame rebuilds them.
+        // next frame rebuilds them. The bars' too.
         self.pane_renderers.clear();
+        self.bars_cache = None;
     }
 
     /// The hovered URL as `pane` sees it: its segments and text when the URL
@@ -959,6 +1232,7 @@ impl Renderer {
             hovered_url: self.hovered_url.as_deref(),
             hovered_url_text: self.hovered_url_text.as_deref(),
             zones: &mut self.tooltip_zones,
+            scratch: std::mem::take(&mut self.test_scratch),
         }
         .build_vertices(
             term,
@@ -1028,7 +1302,8 @@ impl Renderer {
                 } else {
                     None
                 };
-                self.pane_renderers
+                let rebuilt = self
+                    .pane_renderers
                     .entry(pane.pane_id)
                     .or_default()
                     .prepare(
@@ -1042,6 +1317,7 @@ impl Renderer {
                         dirty_panes.contains(&pane.pane_id),
                         &mut self.tooltip_zones,
                     );
+                frame_stats::record_pane(rebuilt);
                 // Compute scissor rect clamped to drawable bounds. Ceil the
                 // extent: truncation shaves up to 1px off the right/bottom
                 // painted edge at fractional split boundaries.
@@ -1081,13 +1357,17 @@ impl Renderer {
 
     /// Render multiple panes. Each entry: (terminal, viewport, shell_ready, is_focused, pane_id, custom_title, has_completion, has_bell, minimized).
     /// `separators` are line segments (x1, y1, x2, y2) drawn between splits.
+    /// Draw one frame of the window, or skip it when nothing visible changed
+    /// (`frame_decision`). Returns why it drew, `None` when it skipped. Timed
+    /// and counted in `frame_stats`.
+    #[allow(clippy::too_many_arguments)]
     pub fn render_panes(
         &mut self,
         layer: &CAMetalLayer,
         panes: &[PaneRenderData],
         separators: &[(f32, f32, f32, f32)],
         tab_titles: &[(String, bool, Option<usize>, bool, bool, bool, bool)],
-        filter: Option<&FilterRenderData>,
+        filter: Option<&FilterRenderData<'_>>,
         tab_bar_left_inset: f32,
         hidden_left: usize,
         hidden_right: usize,
@@ -1108,14 +1388,54 @@ impl Renderer {
         pane_switcher: Option<&PaneSwitcherRenderData<'_>>,
         help_hint_remaining: u32,
         keys_config: Option<&KeysConfig>,
-    ) {
+        window_requested: bool,
+    ) -> Option<frame_decision::FrameCause> {
+        let started = std::time::Instant::now();
+        let cause = self.render_panes_inner(
+            layer, panes, separators, tab_titles, filter, tab_bar_left_inset, hidden_left,
+            hidden_right, focused_column, total_columns, active_tab, total_tabs, active_tab_name,
+            working_agents, unread_panes, sleeping_panes, minimized_counts, show_help,
+            show_mem_report, recent_projects, send_to_window, search_palette, pane_switcher,
+            help_hint_remaining, keys_config, window_requested,
+        );
+        frame_stats::record_render(cause, started.elapsed().as_nanos() as u64);
+        cause
+    }
+
+    fn render_panes_inner(
+        &mut self,
+        layer: &CAMetalLayer,
+        panes: &[PaneRenderData],
+        separators: &[(f32, f32, f32, f32)],
+        tab_titles: &[(String, bool, Option<usize>, bool, bool, bool, bool)],
+        filter: Option<&FilterRenderData<'_>>,
+        tab_bar_left_inset: f32,
+        hidden_left: usize,
+        hidden_right: usize,
+        focused_column: usize,
+        total_columns: usize,
+        active_tab: usize,
+        total_tabs: usize,
+        active_tab_name: &str,
+        working_agents: usize,
+        unread_panes: usize,
+        sleeping_panes: usize,
+        minimized_counts: (usize, usize),
+        show_help: bool,
+        show_mem_report: bool,
+        recent_projects: Option<&RecentProjectsRenderData<'_>>,
+        send_to_window: Option<&SendToWindowRenderData<'_>>,
+        search_palette: Option<&SearchPaletteRenderData<'_>>,
+        pane_switcher: Option<&PaneSwitcherRenderData<'_>>,
+        help_hint_remaining: u32,
+        keys_config: Option<&KeysConfig>,
+        window_requested: bool,
+    ) -> Option<frame_decision::FrameCause> {
         // Reset blink on cursor movement of focused pane (see `CursorBlink`).
-        let focused_epoch = panes.iter().find(|p| p.is_focused).map(|p| {
-            p.terminal
-                .read()
-                .cursor_move_epoch
-                .load(std::sync::atomic::Ordering::Relaxed)
-        });
+        let focused_epoch = panes
+            .iter()
+            .find(|p| p.is_focused)
+            .map(|p| p.signals.cursor_move_epoch.load(std::sync::atomic::Ordering::Relaxed));
         let (blink_on, blink_changed) = self.blink.sample(
             std::time::Instant::now(),
             focused_epoch,
@@ -1124,10 +1444,7 @@ impl Renderer {
         );
 
         // Shared timestamp for time + RSS checks
-        let now_secs = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
+        let now_secs = (self.clock_source)();
 
         // Check if minute changed for global status bar time
         let minute_changed = {
@@ -1144,20 +1461,23 @@ impl Renderer {
             }
         };
 
-        // Update RSS + process count every 2 seconds
+        // Memory, process and I/O figures, refreshed every 2 seconds. A frame
+        // only when what the bar shows actually changed.
         let rss_changed = {
             let epoch_2s = (now_secs / 2) as u32;
             if epoch_2s != self.last_rss_epoch {
                 self.last_rss_epoch = epoch_2s;
-                let rss_mb = crate::get_rss_mb();
-                self.cached_rss_str = if rss_mb >= 0.0 {
-                    format!("{:.1}M", rss_mb)
-                } else {
-                    String::new()
-                };
-                self.cached_proc_count = crate::terminal::pty::foreground_process_count();
-                self.cached_proc_str = format!("▶{}", self.cached_proc_count);
-                true
+                let stats = (self.stats_source)(epoch_2s);
+                let changed = stats.rss != self.cached_rss_str
+                    || stats.procs != self.cached_proc_count
+                    || stats.io != self.cached_io_str;
+                if changed {
+                    self.cached_proc_str = format!("▶{}", stats.procs);
+                    self.cached_rss_str = stats.rss;
+                    self.cached_proc_count = stats.procs;
+                    self.cached_io_str = stats.io;
+                }
+                changed
             } else {
                 false
             }
@@ -1168,110 +1488,131 @@ impl Renderer {
         // one cannot lose them (a clean pane is now drawn from its cache).
         // Sync-deferred panes keep their dirty flag and are drawn from the
         // vertex cache below (their previous, coherent frame).
-        let mut any_dirty = false;
-        let mut any_not_ready = false;
-        let mut any_sync_deferred = false;
-        for pane in panes {
-            if !pane.shell_ready {
-                any_not_ready = true;
-            }
-            if PaneRenderer::in_sync_window(pane) {
-                any_sync_deferred = true;
-                continue; // Don't consume dirty flag — pane will render later
-            }
-            if pane
-                .terminal
-                .read()
-                .dirty
-                .load(std::sync::atomic::Ordering::Relaxed)
-            {
-                any_dirty = true;
-            }
-        }
-        // A clean pane whose status-bar inputs moved (input counter, fg
-        // process, bookmark…) must be redrawn too: those never mark it dirty.
-        let any_key_changed = panes.iter().any(|p| {
-            !p.minimized
-                && self
-                    .pane_renderers
-                    .get(&p.pane_id)
-                    .is_some_and(|r| r.key_changed(&self.pane_draw_key(p, blink_on)))
-        });
-        // If only sync-deferred panes were dirty, still need to render the others
-        let all_ready = !any_not_ready;
-        let has_filter = filter.is_some();
-        let has_recent_projects = recent_projects.is_some();
-        let has_search_palette = search_palette.is_some();
-        let tooltip_animating = self.tooltip_anim > 0 && self.tooltip_anim < TOOLTIP_ANIM_FRAMES;
-        let has_loading = self.loading_progress.is_some();
-        let has_pane_flash = self.pane_flash.is_some();
-        let has_status_text = self.resize_feedback_text.is_some();
-        if all_ready
-            && !any_dirty
-            && !any_key_changed
-            && !any_sync_deferred
-            && !blink_changed
-            && !minute_changed
-            && !rss_changed
-            && !has_filter
-            && !show_help
-            && !show_mem_report
-            && !has_recent_projects
-            && !has_search_palette
-            && !has_pane_flash
-            && !has_status_text
-            && help_hint_remaining == 0
-            && !tooltip_animating
-            && !has_loading
-        {
-            return;
-        }
-
-        let drawable = match layer.nextDrawable() {
-            Some(d) => d,
-            None => return,
-        };
-
         let drawable_size = layer.drawableSize();
         let viewport_w = drawable_size.width as f32;
         let viewport_h = drawable_size.height as f32;
-
-        // Sync state is read once per frame: evaluated twice, a burst ending
-        // in between would leave a pane neither consumed nor sync-deferred.
-        let sync_panes: Vec<u32> = panes
+        // Cmd+P paints an opaque backdrop over the whole window: nothing of
+        // the panes shows, so they are neither scanned nor built nor drawn,
+        // and keep their dirty flags for when it closes.
+        let opaque_overlay = pane_switcher.is_some();
+        let has_filter = filter.is_some();
+        let scan = if opaque_overlay { PaneScan::default() } else { scan_panes(panes, viewport_w, has_filter) };
+        // A clean pane whose status-bar inputs moved (input counter, fg
+        // process, bookmark…) must be redrawn too: those never mark it dirty.
+        // So must a pane on screen with no cached build (it came back from
+        // off screen, its tab was switched to, the config was reloaded).
+        let mut any_key_changed = false;
+        let mut blink_only = false;
+        if !opaque_overlay {
+            for p in panes.iter().filter(|p| !p.minimized) {
+                match self.pane_renderers.get(&p.pane_id) {
+                    Some(r) => match r.key_change(&self.pane_draw_key(p, blink_on)) {
+                        pane_renderer::KeyChange::None => {}
+                        pane_renderer::KeyChange::BlinkOnly => blink_only = true,
+                        pane_renderer::KeyChange::Other => any_key_changed = true,
+                    },
+                    None => any_key_changed |= pane_is_drawn(p, viewport_w, has_filter),
+                }
+            }
+        }
+        let chrome = ChromeKey {
+            viewport: [viewport_w, viewport_h],
+            separators: separators.to_vec(),
+            tab_titles: tab_titles.to_vec(),
+            tab_bar_left_inset,
+            hidden: (hidden_left, hidden_right),
+            columns: (focused_column, total_columns),
+            tabs: (active_tab, total_tabs),
+            active_tab_name: active_tab_name.to_string(),
+            counters: (working_agents, unread_panes, sleeping_panes),
+            minimized_counts,
+            subject_strip: self.subject_strip.clone(),
+            pane_banner: self.pane_banner.clone(),
+            boundary_flash: self.boundary_flash,
+        };
+        let chrome_changed = self.last_chrome.as_ref() != Some(&chrome);
+        let cell_h = self.ctx.atlas.cell_height;
+        let filter_rows = panes
             .iter()
-            .filter(|p| PaneRenderer::in_sync_window(p))
-            .map(|p| p.pane_id)
-            .collect();
+            .find(|p| p.is_focused)
+            .map_or(0, |p| ((p.viewport.height / cell_h).floor() as usize).saturating_sub(1));
+        let overlay = overlay_fingerprint(
+            filter.map(|f| (f, filter_rows)),
+            show_help && keys_config.is_some(),
+            show_mem_report.then_some(self.cached_mem_report.as_slice()),
+            recent_projects,
+            send_to_window,
+            search_palette,
+            pane_switcher,
+        );
+        let tooltip_animating = self.tooltip_anim > 0 && self.tooltip_anim < TOOLTIP_ANIM_FRAMES;
+        let inputs = frame_decision::FrameInputs {
+            all_ready: !scan.any_not_ready,
+            retry: self.retry_frame,
+            any_dirty: scan.any_dirty,
+            any_key_changed,
+            // A pane inside a burst shows its cached frame: redrawing that
+            // shows nothing new, unless there is no coherent one to show (no
+            // build yet, or one made mid-burst, which refreshes every tick).
+            sync_needs_frame: panes.iter().filter(|p| scan.sync_panes.contains(&p.pane_id)).any(|p| {
+                !self
+                    .pane_renderers
+                    .get(&p.pane_id)
+                    .is_some_and(|r| r.coherent_in_sync(&self.pane_draw_key(p, blink_on), p.shell_ready))
+            }),
+            window_requested,
+            chrome_changed,
+            overlay: self.last_overlay != Some(overlay),
+            minute_changed,
+            stats_changed: rss_changed,
+            animating: self.pane_flash.is_some()
+                || self.resize_feedback_text.is_some()
+                || help_hint_remaining > 0
+                || tooltip_animating
+                || self.loading_progress.is_some(),
+            // The blink itself is no reason to draw: when it shows (focused
+            // pane, cursor visible and in view) the pane's key moved with it.
+            blink_changed: blink_only,
+        };
+        let _ = blink_changed;
+        let Some(cause) = frame_decision::frame_cause(&inputs) else {
+            return None;
+        };
+
+
+        let sync_panes = scan.sync_panes;
         // Consume the dirty flags now that this frame will be drawn; the
         // panes that had one are rebuilt, the others may reuse their cache.
         let dirty_panes: Vec<u32> = panes
             .iter()
+            .filter(|_| !opaque_overlay)
             .filter(|p| !sync_panes.contains(&p.pane_id))
-            .filter(|p| {
-                p.terminal
-                    .read()
-                    .dirty
-                    .swap(false, std::sync::atomic::Ordering::Relaxed)
-            })
+            .filter(|p| p.signals.dirty.swap(false, std::sync::atomic::Ordering::Relaxed))
             .map(|p| p.pane_id)
             .collect();
 
         // Build vertices for each pane with its own scissor rect for clipping.
         // pane_draws references the vertex cache by pane id (vertices live in
         // self.pane_renderers).
-        let mut pane_draws = self.rebuild_pane_draws(
-            panes,
-            viewport_w,
-            viewport_h,
-            filter.is_some(),
-            blink_on,
-            &dirty_panes,
-            &sync_panes,
-        );
+        let mut pane_draws = if opaque_overlay {
+            self.tooltip_zones.clear();
+            Vec::new()
+        } else {
+            self.rebuild_pane_draws(
+                panes,
+                viewport_w,
+                viewport_h,
+                filter.is_some(),
+                blink_on,
+                &dirty_panes,
+                &sync_panes,
+            )
+        };
         let atlas_gen_after_panes = self.ctx.atlas.generation;
         let pane_zone_count = self.tooltip_zones.len();
-        let mut overlay_vertices = Vec::new();
+        // Kept in the renderer between frames: its allocation is reused.
+        let mut overlay_vertices = std::mem::take(&mut self.overlay_scratch);
+        overlay_vertices.clear();
 
         // Build overlay vertices (separators, tab bar, status bar, filter, help)
         // These are drawn with a global scissor rect (no per-pane clipping needed)
@@ -1417,47 +1758,64 @@ impl Renderer {
             });
         }
 
-        // Draw tab bar
-        if tab_titles.len() > 0 {
-            self.build_tab_bar_vertices(
+        // Tab bar, subject strip and global bar: built again only when what
+        // they show changed (`BarsKey`), drawn from their cached vertices
+        // otherwise, with the tooltip zones and the minimized counter they
+        // registered.
+        let bars_key = BarsKey {
+            chrome: chrome.clone(),
+            help_hint_remaining,
+            has_keys: keys_config.is_some(),
+            figures: [
+                self.cached_time_str.clone(),
+                self.cached_rss_str.clone(),
+                self.cached_proc_str.clone(),
+                self.cached_io_str.clone(),
+            ],
+            status_text: self.resize_feedback_text.clone(),
+            loading: self.loading_progress,
+            atlas_generation: self.ctx.atlas.generation,
+        };
+        let cached = self.bars_cache.as_ref().filter(|c| c.key == bars_key);
+        if let Some(c) = cached {
+            overlay_vertices.extend_from_slice(&c.verts);
+            self.tooltip_zones.extend(c.zones.iter().cloned());
+            self.minimized_counter_zone = c.minimized_counter_zone;
+        } else {
+            let verts_before = overlay_vertices.len();
+            let zones_before = self.tooltip_zones.len();
+            if tab_titles.len() > 0 {
+                self.build_tab_bar_vertices(&mut overlay_vertices, viewport_w, tab_titles, tab_bar_left_inset);
+            }
+            self.build_subject_strip_vertices(&mut overlay_vertices, viewport_w);
+            self.build_global_status_bar_vertices(
                 &mut overlay_vertices,
                 viewport_w,
-                tab_titles,
-                tab_bar_left_inset,
+                viewport_h,
+                hidden_left,
+                hidden_right,
+                focused_column,
+                total_columns,
+                active_tab,
+                total_tabs,
+                active_tab_name,
+                working_agents,
+                unread_panes,
+                sleeping_panes,
+                minimized_counts.0,
+                minimized_counts.1,
+                help_hint_remaining,
+                keys_config,
             );
+            // A build that evicted the atlas midway holds stale glyphs: not
+            // worth keeping.
+            self.bars_cache = (self.ctx.atlas.generation == bars_key.atlas_generation).then(|| BarsCache {
+                key: bars_key,
+                verts: overlay_vertices[verts_before..].to_vec(),
+                zones: self.tooltip_zones[zones_before..].to_vec(),
+                minimized_counter_zone: self.minimized_counter_zone,
+            });
         }
-        self.build_subject_strip_vertices(&mut overlay_vertices, viewport_w);
-
-        // Update I/O char counters (global totals, persist across pane closures)
-        if rss_changed {
-            let total_in =
-                crate::terminal::pty::GLOBAL_INPUT_CHARS.load(std::sync::atomic::Ordering::Relaxed);
-            let total_out = crate::terminal::pty::GLOBAL_PRINTABLE_CHARS
-                .load(std::sync::atomic::Ordering::Relaxed);
-            self.cached_io_str =
-                format!("↑{} ↓{}", format_count(total_in), format_count(total_out));
-        }
-
-        // Draw global status bar
-        self.build_global_status_bar_vertices(
-            &mut overlay_vertices,
-            viewport_w,
-            viewport_h,
-            hidden_left,
-            hidden_right,
-            focused_column,
-            total_columns,
-            active_tab,
-            total_tabs,
-            active_tab_name,
-            working_agents,
-            unread_panes,
-            sleeping_panes,
-            minimized_counts.0,
-            minimized_counts.1,
-            help_hint_remaining,
-            keys_config,
-        );
 
         // Attention banner over the focused pane's status bar. Drawn in the
         // overlay pass rather than inside the pane's own vertices: those are
@@ -1627,11 +1985,6 @@ impl Renderer {
         }
         self.build_tooltip_vertices(&mut overlay_vertices, viewport_w);
 
-        // Lay every pane's vertices + the overlay end to end in the GPU
-        // buffer, tracking draw ranges. Copied straight from the cache into the
-        // buffer below: no intermediate Vec holding a second copy of the frame.
-        // (start, count, scissor, source pane — None for the overlay)
-        let mut draw_calls: Vec<(usize, usize, MTLScissorRect, Option<u32>)> = Vec::new();
         let global_scissor = MTLScissorRect {
             x: 0,
             y: 0,
@@ -1643,7 +1996,7 @@ impl Renderer {
         // glyphs and grown/repacked the atlas AFTER the pane build — pane UVs
         // would point into the wrong texture. Rebuild the panes once; the
         // overlay vertices themselves are at worst stale for this one frame.
-        if self.ctx.atlas.generation != atlas_gen_after_panes {
+        if self.ctx.atlas.generation != atlas_gen_after_panes && !opaque_overlay {
             let overlay_zones: Vec<TooltipZone> = self.tooltip_zones.split_off(pane_zone_count);
             self.pane_renderers.clear();
             pane_draws = self.rebuild_pane_draws(
@@ -1658,20 +2011,6 @@ impl Renderer {
             self.tooltip_zones.extend(overlay_zones);
         }
 
-        let mut total_vertices = 0usize;
-        for (pane_id, scissor) in &pane_draws {
-            let Some(pane) = self.pane_renderers.get(pane_id) else {
-                continue;
-            };
-            let verts = pane.vertices();
-            draw_calls.push((total_vertices, verts.len(), *scissor, Some(*pane_id)));
-            total_vertices += verts.len();
-        }
-        if !overlay_vertices.is_empty() {
-            draw_calls.push((total_vertices, overlay_vertices.len(), global_scissor, None));
-            total_vertices += overlay_vertices.len();
-        }
-
         // Update viewport buffer if changed
         let viewport = [viewport_w, viewport_h];
         if viewport != self.last_viewport {
@@ -1682,8 +2021,28 @@ impl Renderer {
             }
         }
 
-        // Update atlas size buffer if atlas grew
-        self.ctx.sync_atlas_size();
+
+        // The drawable last, once the frame is built: held for the whole
+        // build, it was one fewer for the compositor, and `nextDrawable`
+        // blocks when none is free.
+        #[cfg(test)]
+        let refused = std::mem::take(&mut self.refuse_next_drawable);
+        #[cfg(not(test))]
+        let refused = false;
+        let drawable = match layer.nextDrawable().filter(|_| !refused) {
+            Some(d) => d,
+            None => {
+                // The panes are built and their dirty flags consumed: the
+                // next tick must draw them from their caches even if nothing
+                // else asks for a frame (`FrameCause::Retry`).
+                self.retry_frame = true;
+                frame_stats::record_dropped();
+                return Some(cause);
+            }
+        };
+        self.retry_frame = false;
+        self.last_chrome = Some(chrome);
+        self.last_overlay = Some(overlay);
 
         let pass_desc = {
             let desc = MTLRenderPassDescriptor::new();
@@ -1705,94 +2064,91 @@ impl Renderer {
             Some(buf) => buf,
             None => {
                 log::error!("Metal: failed to create command buffer, skipping frame");
-                return;
+                frame_stats::record_dropped();
+                return Some(cause);
             }
         };
         let encoder = match cmd_buf.renderCommandEncoderWithDescriptor(&pass_desc) {
             Some(enc) => enc,
             None => {
                 log::error!("Metal: failed to create render encoder, skipping frame");
-                return;
+                frame_stats::record_dropped();
+                return Some(cause);
             }
         };
 
-        if total_vertices > 0 {
-            let total_bytes = total_vertices * std::mem::size_of::<Vertex>();
-
-            let buf_idx = self.vertex_buf_idx;
-            self.vertex_buf_idx = 1 - buf_idx;
-
-            let current_capacity = self.vertex_buf_capacity;
-            if total_bytes > current_capacity {
-                // Grow to next power-of-two that fits
-                let new_capacity = total_bytes.next_power_of_two();
-                log::warn!(
-                    "Vertex data ({} bytes) exceeds buffer ({} bytes), growing to {} bytes",
-                    total_bytes,
-                    current_capacity,
-                    new_capacity
-                );
-                let device = layer.device().expect("no Metal device on layer");
-                for i in 0..2 {
-                    self.vertex_bufs[i] = device
-                        .newBufferWithLength_options(
-                            new_capacity,
-                            MTLResourceOptions(
-                                MTLResourceOptions::CPUCacheModeDefaultCache.0
-                                    | MTLResourceOptions::StorageModeShared.0,
-                            ),
-                        )
-                        .expect("failed to reallocate vertex buffer");
-                }
-                self.vertex_buf_capacity = new_capacity;
-            }
-
-            let vertex_buf = &self.vertex_bufs[buf_idx];
-            let dst = vertex_buf.contents().as_ptr() as *mut Vertex;
-            for &(start, count, _, source) in &draw_calls {
-                let src: &[Vertex] = match source {
-                    Some(pane_id) => match self.pane_renderers.get(&pane_id) {
-                        Some(pane) => pane.vertices(),
-                        None => continue,
-                    },
-                    None => &overlay_vertices,
-                };
-                debug_assert_eq!(src.len(), count);
-                // SAFETY: the buffer holds at least total_vertices vertices
-                // (grown above) and the ranges in draw_calls are disjoint.
-                unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst.add(start), count) };
-            }
-
-            encoder.setRenderPipelineState(&self.ctx.pipeline);
+        // Each pane is drawn from its own GPU buffer, written only when the
+        // pane was rebuilt since the last upload (`gpu_ring`); the bars and
+        // overlays from theirs, written every drawn frame. A slot is never
+        // rewritten while a frame in flight may read it.
+        self.frame_serial += 1;
+        let serial = self.frame_serial;
+        let completed = self.gpu_completed.load(std::sync::atomic::Ordering::Acquire);
+        let device = self.ctx.atlas.device.clone();
+        let alloc = |bytes: usize| MetalStore::new(&device, bytes);
+        let mut pane_bytes = 0u64;
+        encoder.setRenderPipelineState(&self.ctx.pipeline);
+        self.ctx.bind_atlas_size(&encoder);
+        unsafe {
+            encoder.setVertexBuffer_offset_atIndex(Some(&self.viewport_buf), 0, 1);
+            encoder.setFragmentTexture_atIndex(Some(&*self.ctx.atlas.texture), 0);
+        }
+        let draw = |encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+                    buf: &MetalStore,
+                    count: usize,
+                    scissor: MTLScissorRect| {
+            encoder.setScissorRect(scissor);
             unsafe {
-                encoder.setVertexBuffer_offset_atIndex(Some(vertex_buf), 0, 0);
-                encoder.setVertexBuffer_offset_atIndex(Some(&self.viewport_buf), 0, 1);
-                encoder.setVertexBuffer_offset_atIndex(Some(&self.ctx.atlas_size_buf), 0, 2);
-                encoder.setFragmentTexture_atIndex(Some(&*self.ctx.atlas.texture), 0);
+                encoder.setVertexBuffer_offset_atIndex(Some(&buf.0), 0, 0);
+                encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, count);
             }
-
-            // Draw each group with its own scissor rect
-            for &(start, count, ref scissor, _) in &draw_calls {
-                encoder.setScissorRect(MTLScissorRect {
-                    x: scissor.x,
-                    y: scissor.y,
-                    width: scissor.width,
-                    height: scissor.height,
-                });
-                unsafe {
-                    encoder.drawPrimitives_vertexStart_vertexCount(
-                        MTLPrimitiveType::Triangle,
-                        start,
-                        count,
-                    );
-                }
+        };
+        for (pane_id, scissor) in &pane_draws {
+            let Some(pane) = self.pane_renderers.get(pane_id) else { continue };
+            let verts = pane.vertices();
+            if verts.is_empty() {
+                continue;
             }
+            let build = pane.build_id();
+            let gpu = self.pane_gpu.entry(*pane_id).or_default();
+            if gpu.0 != build {
+                let bytes = vertex_bytes(verts);
+                gpu.1.write(bytes, completed, &alloc);
+                gpu.0 = build;
+                pane_bytes += bytes.len() as u64;
+            }
+            if let Some((buf, len)) = gpu.1.use_current(serial) {
+                draw(&encoder, buf, len / std::mem::size_of::<Vertex>(), *scissor);
+            }
+        }
+        let overlay_bytes = vertex_bytes(&overlay_vertices);
+        if !overlay_bytes.is_empty() {
+            self.overlay_gpu.write(overlay_bytes, completed, &alloc);
+            if let Some((buf, len)) = self.overlay_gpu.use_current(serial) {
+                draw(&encoder, buf, len / std::mem::size_of::<Vertex>(), global_scissor);
+            }
+        }
+        frame_stats::record_bytes(pane_bytes, overlay_bytes.len() as u64);
+        self.overlay_scratch = overlay_vertices;
+        self.last_frame_pane_bytes = pane_bytes;
+        // The GPU buffers of panes that lost their cache (closed, minimized,
+        // off screen) go with it.
+        let renderers = &self.pane_renderers;
+        self.pane_gpu.retain(|id, _| renderers.contains_key(id));
+        {
+            let done = self.gpu_completed.clone();
+            let handler = block2::RcBlock::new(move |_: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                done.fetch_max(serial, std::sync::atomic::Ordering::Release);
+            });
+            unsafe { cmd_buf.addCompletedHandler(block2::RcBlock::as_ptr(&handler)) };
         }
 
         encoder.endEncoding();
         let mtl_drawable: &ProtocolObject<dyn MTLDrawable> = ProtocolObject::from_ref(&*drawable);
         cmd_buf.presentDrawable(mtl_drawable);
         cmd_buf.commit();
+        frame_stats::record_presented();
+        Some(cause)
     }
 
     /// Paint `text` over the whole status-bar row of `vp`, on a solid `color`
@@ -2431,7 +2787,7 @@ impl Renderer {
         &mut self,
         vertices: &mut Vec<Vertex>,
         vp: &PaneViewport,
-        filter: &FilterRenderData,
+        filter: &FilterRenderData<'_>,
     ) {
         let selected_bg = self.switcher_selected_bg;
         build_filter_overlay(&mut self.ctx, vertices, vp, filter, selected_bg);
@@ -2449,7 +2805,8 @@ impl Renderer {
         let atlas_bytes = self.ctx.atlas.mem_bytes();
         let atlas_dims = self.ctx.atlas.texture_size();
         let glyph_count = self.ctx.atlas.glyphs.len() + self.ctx.atlas.cluster_glyphs.len();
-        let vertex_bytes = self.vertex_buf_capacity * 2; // double-buffered
+        let vertex_bytes = self.overlay_gpu.capacity_bytes()
+            + self.pane_gpu.values().map(|(_, ring)| ring.capacity_bytes()).sum::<usize>();
         (atlas_bytes, atlas_dims, glyph_count, vertex_bytes)
     }
 
@@ -4260,7 +4617,7 @@ pub(super) fn build_filter_overlay(
     ctx: &mut RenderContext,
     vertices: &mut Vec<Vertex>,
     vp: &PaneViewport,
-    filter: &FilterRenderData,
+    filter: &FilterRenderData<'_>,
     selected_bg: [f32; 3],
 ) {
     let cell_w = ctx.atlas.cell_width;
@@ -5182,6 +5539,9 @@ mod vertex_snapshots {
 
     const CELL_W: f32 = 10.0;
     const CELL_H: f32 = 20.0;
+    /// What `dump` multiplies texture coordinates by: the fake atlas size
+    /// while the build wrote normalized coordinates, 1 once it writes pixels.
+    const UV_SCALE: [f32; 2] = [1.0, 1.0];
 
     fn renderer() -> Renderer {
         let device = MTLCreateSystemDefaultDevice().expect("no Metal device");
@@ -5283,12 +5643,16 @@ mod vertex_snapshots {
             if i % 6 == 0 {
                 out.push_str(&format!("# quad {}\n", i / 6));
             }
+            // Texture coordinates in atlas pixels (the fake atlas is
+            // 1024×512): the unit the build writes since item 22 of the
+            // display review, and the same numbers the normalized ones gave
+            // once multiplied back, so the switch left every snapshot as is.
             out.push_str(&format!(
                 "pos {} {} | uv {} {} | fg {} {} {} {} | bg {} {} {} {}\n",
                 f(v.position[0]),
                 f(v.position[1]),
-                f(v.tex_coords[0]),
-                f(v.tex_coords[1]),
+                f(v.tex_coords[0] * UV_SCALE[0]),
+                f(v.tex_coords[1] * UV_SCALE[1]),
                 f(v.color[0]),
                 f(v.color[1]),
                 f(v.color[2]),
@@ -5324,6 +5688,46 @@ mod vertex_snapshots {
             }
             _ => std::fs::write(&path, got).expect("write snapshot"),
         }
+    }
+
+    /// Cost of one pane build (`build_vertices`), the work a dirty pane
+    /// costs per frame: a 200×50 pane full of text, without and with a
+    /// selection over all of it. Run with:
+    /// `cargo test --release --lib bench_pane_build -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_pane_build() {
+        let mut r = renderer();
+        let mut t = term(200, 50);
+        let line: String = (0..200).map(|i| (b'a' + (i % 26) as u8) as char).collect();
+        let lines: Vec<&str> = (0..50).map(|_| line.as_str()).collect();
+        type_lines(&mut t, &lines);
+        fill_atlas(&mut r, &t);
+        let vp = PaneViewport { x: 0.0, y: 0.0, width: 2010.0, height: 1000.0 };
+        let run = |r: &mut Renderer, t: &TerminalState, label: &str| {
+            let runs = 200;
+            let mut best = std::time::Duration::MAX;
+            let mut total = std::time::Duration::ZERO;
+            let mut quads = 0;
+            for _ in 0..runs {
+                let s = std::time::Instant::now();
+                let v = r.build_vertices(t, &vp, true, true, true, None, PaneAttention::None, 0, 1, None, false);
+                let e = s.elapsed();
+                quads = v.len() / 6;
+                // Hand it back, as a pane's cache does between two builds.
+                r.test_scratch = v;
+                best = best.min(e);
+                total += e;
+            }
+            println!("BENCH pane build {label}: mean {:?}, best {:?}, {} quads", total / runs, best, quads);
+        };
+        run(&mut r, &t, "200x50 full");
+        t.selection = Some(Selection {
+            anchor: GridPos { line: 0, col: 0 },
+            end: GridPos { line: 60, col: 199 },
+            mode: SelectionMode::Normal,
+        });
+        run(&mut r, &t, "200x50 full, all selected");
     }
 
     #[test]
@@ -5463,7 +5867,7 @@ mod vertex_snapshots {
         };
         let filter = FilterRenderData {
             query: "err".into(),
-            matches: vec![
+            matches: &[
                 FilterMatch {
                     abs_line: 3,
                     text: "an error here".into(),
@@ -5501,7 +5905,7 @@ mod vertex_snapshots {
         check("filter_overlay", &vs);
         let hinted = FilterRenderData {
             query: String::new(),
-            matches: Vec::new(),
+            matches: &[],
             selected: 0,
             hint: Some("\u{2191} recall".into()),
         };

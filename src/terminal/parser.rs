@@ -274,14 +274,25 @@ impl VteHandler {
             // Any op may rewrite cells or shift lines: let index-keyed caches
             // (the Ctrl+F filter matches) know they must recompute.
             term.bump_content_generation();
+            term.begin_batch();
             for op in self.ops.drain(..) {
                 match op {
                     TermOp::Print(buf) => {
                         use unicode_segmentation::UnicodeSegmentation;
-                        let char_count = buf.chars().count() as u64;
-                        for cluster in buf.graphemes(true) {
-                            term.put_cluster(cluster);
-                        }
+                        // Printable ASCII is one grapheme per character (the
+                        // only multi-char ASCII cluster, CR LF, never reaches a
+                        // print run): no segmentation, no second counting pass.
+                        let char_count = if buf.is_ascii() {
+                            for b in buf.bytes() {
+                                term.put_char(b as char);
+                            }
+                            buf.len() as u64
+                        } else {
+                            for cluster in buf.graphemes(true) {
+                                term.put_cluster(cluster);
+                            }
+                            buf.chars().count() as u64
+                        };
                         term.printable_chars.fetch_add(char_count, std::sync::atomic::Ordering::Relaxed);
                         super::pty::GLOBAL_PRINTABLE_CHARS.fetch_add(char_count, std::sync::atomic::Ordering::Relaxed);
                     }
@@ -358,21 +369,15 @@ impl VteHandler {
                             2004 => term.bracketed_paste = on,
                             2026 => {
                                 if on {
-                                    term.synchronized_output = true;
                                     // Don't reset the timer on nested/repeated ?2026h
                                     // within an active window — otherwise the fallback
                                     // timeout never fires and the pane stays stale for
                                     // the whole burst. But if the previous window
                                     // already EXPIRED (a ?2026l was lost), this h is a
                                     // new burst: re-arm, or sync stays dead forever.
-                                    let expired = term.sync_output_since
-                                        .is_none_or(|s| s.elapsed().as_millis() >= 150);
-                                    if expired {
-                                        term.sync_output_since = Some(std::time::Instant::now());
-                                    }
+                                    term.sync.begin();
                                 } else {
-                                    term.synchronized_output = false;
-                                    term.sync_output_since = None;
+                                    term.sync.end();
                                     term.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
                                 }
                             }
@@ -523,7 +528,7 @@ impl VteHandler {
                             1006 => if term.sgr_mouse { 1 } else { 2 },
                             1049 => if term.in_alt_screen { 1 } else { 2 },
                             2004 => if term.bracketed_paste { 1 } else { 2 },
-                            2026 => if term.synchronized_output { 1 } else { 2 },
+                            2026 => if term.sync.is_active() { 1 } else { 2 },
                             _ => 0,
                         };
                         pty_responses.push(format!("\x1b[?{};{}$y", mode, value).into_bytes());
@@ -550,6 +555,7 @@ impl VteHandler {
             // are drawn from their cached vertices), so any batch that touched
             // the terminal marks it here rather than trusting every mutator to.
             term.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+            term.end_batch();
         }
         // Write lock released — now send PTY responses without holding any lock
         for response in &pty_responses {
@@ -1188,6 +1194,47 @@ mod tests {
             handler.apply_ops();
         }
         term
+    }
+
+    /// Throughput of the output path: ASCII lines (a build log) and lines
+    /// mixing colors and non-ASCII text (an agent's answer), parsed and applied
+    /// in 4 KB chunks like the PTY reader does. Run with:
+    /// `cargo test --release --lib bench_parse_throughput -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_parse_throughput() {
+        let mut ascii = Vec::new();
+        for i in 0..40_000 {
+            ascii.extend_from_slice(format!("[{i:>6}] Compiling crate-{i} v0.1.0 (/some/path/to/the/crate)\r\n").as_bytes());
+        }
+        let mut mixed = Vec::new();
+        for i in 0..20_000 {
+            mixed.extend_from_slice(
+                format!("\x1b[1;34m●\x1b[0m Réponse {i} — the café’s naïve résumé \x1b[32m✓ done\x1b[0m 漢字\r\n").as_bytes(),
+            );
+        }
+        for (name, bytes, chunk) in [
+            ("ascii", &ascii, 4096),
+            ("mixed", &mixed, 4096),
+            ("ascii 32K chunks", &ascii, 32 * 1024),
+            ("mixed 32K chunks", &mixed, 32 * 1024),
+        ] {
+            let chunks: Vec<&[u8]> = bytes.chunks(chunk).collect();
+            let mut best = f64::MAX;
+            for _ in 0..5 {
+                let t = std::time::Instant::now();
+                let term = drive(200, 50, &chunks);
+                let ms = t.elapsed().as_secs_f64() * 1000.0;
+                drop(term);
+                best = best.min(ms);
+            }
+            println!(
+                "BENCH parse {name}: {:.1} MB in {:.1} ms best of 5 ({:.0} MB/s)",
+                bytes.len() as f64 / 1e6,
+                best,
+                bytes.len() as f64 / 1e6 / (best / 1000.0)
+            );
+        }
     }
 
     /// Feed more bytes into an existing terminal (all parser state that matters

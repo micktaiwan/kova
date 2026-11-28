@@ -934,7 +934,7 @@ impl KovaView {
             needs_search: false,
             last_edit: None,
         });
-        self.mark_dirty();
+        self.request_frame();
     }
 
     /// Walk every Kova window in the process and collect a snapshot suitable for
@@ -1035,7 +1035,7 @@ impl KovaView {
             let _ = tx.send((query_id, hits));
         });
 
-        self.mark_dirty();
+        self.request_frame();
     }
 
     /// Drain any pending worker results into the palette state. Called by the
@@ -1111,7 +1111,7 @@ impl KovaView {
         }
 
         if updated {
-            self.mark_dirty();
+            self.request_frame();
         }
     }
 
@@ -1124,7 +1124,7 @@ impl KovaView {
                 &state.query,
             );
         }
-        self.mark_dirty();
+        self.request_frame();
     }
 
     /// Cmd+V while the palette is open: the clipboard's first line goes in at
@@ -1141,7 +1141,7 @@ impl KovaView {
             state.last_edit = None;
             drop_recall_rows(state);
         }
-        self.mark_dirty();
+        self.request_frame();
     }
 
     /// Open the selected hit (Enter, or a click on a row). Live search keeps
@@ -1181,7 +1181,7 @@ impl KovaView {
                     // it is complete, so run it on the next tick.
                     state.last_edit = None;
                 }
-                self.mark_dirty();
+                self.request_frame();
             }
             Some(hit) => {
                 self.close_search_palette();
@@ -1222,7 +1222,7 @@ impl KovaView {
         if let Some(state) = self.ivars().search_palette.borrow_mut().as_mut() {
             state.selected = row;
         }
-        self.mark_dirty();
+        self.request_frame();
         self.open_selected_search_hit();
     }
 
@@ -1249,7 +1249,7 @@ impl KovaView {
         }
         scroll_rows(state, lines, geom.max_visible);
         drop(guard);
-        self.mark_dirty();
+        self.request_frame();
     }
 
     /// Handle key events while the search palette overlay is active.
@@ -1278,7 +1278,7 @@ impl KovaView {
                     }
                 }
                 drop(guard);
-                self.mark_dirty();
+                self.request_frame();
                 return;
             }
             0x7D => {
@@ -1293,7 +1293,7 @@ impl KovaView {
                     }
                 }
                 drop(guard);
-                self.mark_dirty();
+                self.request_frame();
                 return;
             }
             // Left/Right arrows move the input caret.
@@ -1303,7 +1303,7 @@ impl KovaView {
                     if state.cursor > 0 { state.cursor -= 1; }
                 }
                 drop(guard);
-                self.mark_dirty();
+                self.request_frame();
                 return;
             }
             0x7C => {
@@ -1313,7 +1313,7 @@ impl KovaView {
                     if state.cursor < len { state.cursor += 1; }
                 }
                 drop(guard);
-                self.mark_dirty();
+                self.request_frame();
                 return;
             }
             _ => {}
@@ -1341,7 +1341,7 @@ impl KovaView {
                     }
                 }
                 drop(guard);
-                self.mark_dirty();
+                self.request_frame();
             }
             // Cmd or Ctrl with a letter is a shortcut, not typing: without this
             // guard Cmd+A would insert an "a".
@@ -1361,7 +1361,7 @@ impl KovaView {
                     drop_recall_rows(state);
                 }
                 drop(guard);
-                self.mark_dirty();
+                self.request_frame();
             }
             _ => {}
         }

@@ -234,7 +234,7 @@ impl KovaView {
         let fps = self.ivars().config.get().map(|c| c.terminal.fps).unwrap_or(60) as u32;
         *self.ivars().attention_banner.borrow_mut() =
             Some((tier.label().to_string(), tier.color(), fps * 2));
-        self.mark_dirty();
+        self.request_frame();
     }
 
     /// Jump to the next pane asking for attention, across every tab and every

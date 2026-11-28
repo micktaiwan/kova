@@ -93,7 +93,14 @@ pub fn for_shell(shell_pid: u32) -> Option<AgentSession> {
             background_shells: s.background_shells,
         });
     }
-    if let Some(s) = crate::codex_session::for_shell(shell_pid) {
+    // Codex, omp, Tazu and Pi walk the process table: their scan runs once a
+    // second on a background thread (`agent_scan`), read here as a snapshot.
+    let scan = crate::agent_scan::latest();
+    // A pane that just started omp or Pi must not wait for the next scan, nor
+    // one that closed it keep claiming it: their processes under the shell
+    // are read directly, once for both probes, when the scan says nothing.
+    let mut descendants: Option<Vec<(u32, Vec<u8>)>> = None;
+    if let Some(s) = scan.codex.get(&shell_pid).cloned() {
         return Some(AgentSession {
             agent: Agent::Codex,
             pid: None,
@@ -104,7 +111,12 @@ pub fn for_shell(shell_pid: u32) -> Option<AgentSession> {
             background_shells: false,
         });
     }
-    if let Some(s) = crate::omp_session::for_shell(shell_pid) {
+    let omp = scan.omp.get(&shell_pid).cloned().or_else(|| {
+        crate::omp_session::detect(
+            descendants.get_or_insert_with(|| crate::pi_session::shell_descendants(shell_pid)),
+        )
+    });
+    if let Some(s) = omp {
         return Some(AgentSession {
             agent: Agent::Omp,
             pid: None,
@@ -115,7 +127,7 @@ pub fn for_shell(shell_pid: u32) -> Option<AgentSession> {
             background_shells: false,
         });
     }
-    if let Some(s) = crate::tazu_session::for_shell(shell_pid) {
+    if let Some(s) = scan.tazu.get(&shell_pid).cloned() {
         return Some(AgentSession {
             agent: Agent::Tazu,
             pid: None,
@@ -126,7 +138,11 @@ pub fn for_shell(shell_pid: u32) -> Option<AgentSession> {
             background_shells: false,
         });
     }
-    let s = crate::pi_session::for_shell(shell_pid)?;
+    let s = scan.pi.get(&shell_pid).cloned().or_else(|| {
+        crate::pi_session::detect(
+            descendants.get_or_insert_with(|| crate::pi_session::shell_descendants(shell_pid)),
+        )
+    })?;
     Some(AgentSession {
         agent: Agent::Pi,
         pid: None,
@@ -216,5 +232,39 @@ mod live_probe {
         let pid: u32 = std::env::var("KOVA_SHELL_PID").unwrap().parse().unwrap();
         let session = super::for_shell(pid).expect("an agent session under this shell");
         println!("agent={:?} background_shells={}", session.agent, session.background_shells);
+    }
+
+    /// What one `check_running` pass costs the main thread when the scanners'
+    /// one-second caches have run out: every pane asks `for_shell`, and the
+    /// first ask of each scanner walks the whole process table. 20 live pids
+    /// stand in for 20 panes that run no agent (the costly case: every
+    /// scanner is asked, and Pi and omp probe the shell's children).
+    #[test]
+    #[ignore = "timing; run with --release --ignored --nocapture"]
+    fn bench_agent_lookup_pass() {
+        let shells: Vec<u32> = crate::pi_session::live_pids().into_iter().take(20).collect();
+        let runs = 20u32;
+        // The launch scan, done once on the caller's thread, is not a pass.
+        let _ = crate::agent_scan::latest();
+        let mut total = std::time::Duration::ZERO;
+        let mut max = std::time::Duration::ZERO;
+        for _ in 0..runs {
+            // Since item 14 the scans run on their own thread: what a pass
+            // costs the main thread is the snapshot read and the probes.
+            let t = std::time::Instant::now();
+            for &s in &shells {
+                let _ = super::for_shell(s);
+            }
+            let e = t.elapsed();
+            total += e;
+            max = max.max(e);
+        }
+        println!(
+            "BENCH agent lookup pass, caches expired, {} shells: mean {:?}, max {:?} ({} live pids)",
+            shells.len(),
+            total / runs,
+            max,
+            crate::pi_session::live_pids().len()
+        );
     }
 }

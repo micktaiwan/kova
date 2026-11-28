@@ -18,7 +18,7 @@
 use super::context::RenderContext;
 use super::vertex::Vertex;
 use super::{
-    ITALIC_SHEAR, PaneAttention, PaneRenderData, PaneViewport, TooltipZone, bg_runs, fade_toward,
+    ITALIC_SHEAR, PaneAttention, PaneRenderData, PaneViewport, TooltipZone, bg_runs_into, fade_toward,
     format_count, format_last_activity, program_status_color, push_bg_quad, push_bg_quad_alpha,
 };
 use crate::config::{Config, DimMode};
@@ -87,6 +87,9 @@ impl PaneStyle {
 /// is clean and its key unchanged — see `can_reuse_pane_cache`.
 struct PaneVertexEntry {
     verts: Vec<Vertex>,
+    /// Unique id of this build (`next_build_id`): a GPU copy made from
+    /// another build, even of another `PaneRenderer`, never passes for it.
+    build: u64,
     mid_sync: bool,
     ready: bool,
     /// Everything the build read besides the grid (which `dirty` covers).
@@ -156,6 +159,47 @@ pub(super) fn can_reuse_pane_cache(
     }
 }
 
+/// A process-wide counter, so two builds never share an id.
+fn next_build_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The horizontal spans covered by one quad per cell for columns `lo..=hi`,
+/// each cell's quad starting at `(ox + col × cell_w).round()` and `cell_w`
+/// wide, merged where neighbours touch or overlap. Where rounding opens a gap
+/// (a cell width whose fraction is under one half), the span is cut there:
+/// the union is exactly the per-cell quads', so the same pixels are covered,
+/// with one quad per span instead of one per cell.
+pub(super) fn touching_cell_runs(ox: f32, cell_w: f32, lo: usize, hi: usize) -> Vec<(f32, f32)> {
+    let mut runs: Vec<(f32, f32)> = Vec::new();
+    for col in lo..=hi {
+        let x = (ox + col as f32 * cell_w).round();
+        let end = x + cell_w;
+        match runs.last_mut() {
+            Some((_, last_end)) if x <= *last_end => *last_end = last_end.max(end),
+            _ => runs.push((x, end)),
+        }
+    }
+    runs
+}
+
+/// How a pane's draw key moved since its cached build.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum KeyChange {
+    None,
+    /// Only the cursor blink phase flipped.
+    BlinkOnly,
+    Other,
+}
+
+/// Whether `build_vertices` draws the cursor at all (in either blink phase):
+/// visible, and on a row of the viewport once the scrollback offset applies.
+pub(super) fn cursor_drawn(t: &TerminalState) -> bool {
+    let screen_y = t.scroll_offset() + t.cursor_y as i32;
+    t.cursor_visible && screen_y >= 0 && screen_y < t.rows as i32
+}
+
 /// Draws one pane and keeps its last build. Owned by the host, one per pane;
 /// dropping it (or `invalidate`) forgets the cache, nothing else.
 #[derive(Default)]
@@ -169,9 +213,8 @@ impl PaneRenderer {
     /// ?2026l can't freeze the pane; a full TUI repaint spanning several PTY
     /// chunks fits comfortably within the window.
     pub(super) fn in_sync_window(pane: &PaneRenderData) -> bool {
-        let t = pane.terminal.read();
-        t.synchronized_output
-            && t.sync_output_since.is_some_and(|s| s.elapsed().as_millis() < 150)
+        // Read from the shared atomics: no terminal lock (`TermSignals`).
+        pane.signals.sync.in_window()
     }
 
     /// Everything `pane`'s build reads besides its grid (see `PaneDrawKey`).
@@ -192,7 +235,12 @@ impl PaneRenderer {
             is_focused: pane.is_focused,
             dim_unfocused: pane.dim_unfocused,
             outlined: pane.outlined,
-            show_blink: if pane.is_focused { blink_on } else { true },
+            // The phase only matters where the build draws a blinking cursor:
+            // the focused pane, cursor visible, inside the viewport (the test
+            // `build_vertices` makes before drawing it). Anywhere else the
+            // vertices are the same in both phases, and a flip must neither
+            // change the key nor rebuild the pane.
+            show_blink: if pane.is_focused && cursor_drawn(&t) { blink_on } else { true },
             hover,
             custom_title: pane.custom_title.clone(),
             has_bell: pane.has_bell,
@@ -212,13 +260,45 @@ impl PaneRenderer {
     /// bookmark, blink…). Those never mark the terminal dirty; the grid's own
     /// changes are the terminal's `dirty` flag. False without a cached build.
     pub(super) fn key_changed(&self, key: &PaneDrawKey) -> bool {
-        self.entry.as_ref().is_some_and(|e| e.key != *key)
+        self.key_change(key) != KeyChange::None
+    }
+
+    /// Like `key_changed`, telling a lone blink flip from any other change,
+    /// so the frame counters can name it.
+    pub(super) fn key_change(&self, key: &PaneDrawKey) -> KeyChange {
+        let Some(e) = self.entry.as_ref() else { return KeyChange::None };
+        if e.key == *key {
+            KeyChange::None
+        } else if e.key.show_blink != key.show_blink
+            && (PaneDrawKey { show_blink: key.show_blink, ..e.key.clone() }) == *key
+        {
+            KeyChange::BlinkOnly
+        } else {
+            KeyChange::Other
+        }
+    }
+
+    /// Inside a sync burst: whether the cached build is a coherent frame this
+    /// pane can show as is (`can_reuse_pane_cache` with `in_sync`).
+    pub(super) fn coherent_in_sync(&self, key: &PaneDrawKey, shell_ready: bool) -> bool {
+        can_reuse_pane_cache(
+            self.entry.as_ref().map(|e| (&e.key, e.mid_sync, e.ready)),
+            key,
+            shell_ready,
+            true,
+            false,
+        )
     }
 
     /// Whether a build is cached (false before the first one, or after the
     /// cache was dropped).
     pub(super) fn is_built(&self) -> bool {
         self.entry.is_some()
+    }
+
+    /// Id of the cached build, 0 before the first one.
+    pub(super) fn build_id(&self) -> u64 {
+        self.entry.as_ref().map_or(0, |e| e.build)
     }
 
     /// The vertices of the last build, empty before the first one.
@@ -228,7 +308,8 @@ impl PaneRenderer {
 
     /// Make sure the cache holds this frame's vertices: reuse the last build
     /// when `can_reuse_pane_cache` allows it, rebuild otherwise. Tooltip zones
-    /// of the pane's status bar are appended to `zones` either way.
+    /// of the pane's status bar are appended to `zones` either way. Returns
+    /// whether the pane was rebuilt.
     pub(super) fn prepare(
         &mut self,
         ctx: &mut RenderContext,
@@ -240,7 +321,7 @@ impl PaneRenderer {
         in_sync: bool,
         dirty: bool,
         zones: &mut Vec<TooltipZone>,
-    ) {
+    ) -> bool {
         let vp = &pane.viewport;
         let show_blink = key.show_blink;
         let pin = key.input_chars;
@@ -259,12 +340,26 @@ impl PaneRenderer {
             if let Some(e) = &self.entry {
                 zones.extend(e.zones.iter().cloned());
             }
-            return;
+            return false;
         }
         let (cell_w, cell_h) = ctx.cell_size();
         let zones_before = zones.len();
         let pane_verts = {
-            let mut build = PaneBuild { ctx, style, dim_unfocused: pane.dim_unfocused, hovered_url, hovered_url_text, zones };
+            // The previous build's vector, emptied: its capacity is what this
+            // pane needed last time, so the new build rarely reallocates.
+            let recycled = self.entry.take().map(|mut e| {
+                e.verts.clear();
+                e.verts
+            });
+            let mut build = PaneBuild {
+                ctx,
+                style,
+                dim_unfocused: pane.dim_unfocused,
+                hovered_url,
+                hovered_url_text,
+                zones,
+                scratch: recycled.unwrap_or_default(),
+            };
             let pane_attention = PaneAttention::from_flags(pane.has_bell, pane.has_completion);
             let mut verts = if pane.shell_ready {
                 let t = pane.terminal.read();
@@ -286,6 +381,7 @@ impl PaneRenderer {
         };
         self.entry = Some(PaneVertexEntry {
             verts: pane_verts,
+            build: next_build_id(),
             // A cache-miss build during a sync burst is possibly
             // torn: never reuse it as a "coherent previous frame";
             // it refreshes every tick until a clean build replaces it.
@@ -294,6 +390,7 @@ impl PaneRenderer {
             key,
             zones: zones[zones_before..].to_vec(),
         });
+        true
     }
 }
 
@@ -310,6 +407,10 @@ pub(super) struct PaneBuild<'a> {
     /// Hovered URL text (for status bar display)
     pub(super) hovered_url_text: Option<&'a str>,
     pub(super) zones: &'a mut Vec<TooltipZone>,
+    /// An empty vector the next build fills, keeping its allocation (the
+    /// pane's previous build). Allocating rows × cols × 6 vertices for every
+    /// build, and keeping that worst case in the cache, is what it replaces.
+    pub(super) scratch: Vec<Vertex>,
 }
 
 impl PaneBuild<'_> {
@@ -331,54 +432,13 @@ impl PaneBuild<'_> {
         fg_process: Option<&str>,
         bookmarked: bool,
     ) -> Vec<Vertex> {
-        // Pass 1: collect unknown chars/clusters for dynamic rasterization
+        // Glyphs missing from the atlas are rasterized where the glyph pass
+        // meets them: vertices hold atlas pixels, so an atlas that grows
+        // meanwhile leaves the ones already built valid (an eviction bumps
+        // the generation and the caller rebuilds). The pre-pass that looked
+        // for them over the whole grid first is gone.
         let display = term.visible_lines();
-        let mut unknown_chars: Vec<char> = Vec::new();
-        let mut unknown_italic_chars: Vec<char> = Vec::new();
-        let mut unknown_clusters: Vec<Box<str>> = Vec::new();
         let has_italic = self.ctx.atlas.has_italic();
-        {
-            let mut seen_chars = std::collections::HashSet::new();
-            let mut seen_italic = std::collections::HashSet::new();
-            let mut seen_clusters = std::collections::HashSet::new();
-            for line in display.iter() {
-                for cell in line.iter() {
-                    if let Some(ref cluster) = cell.cluster {
-                        if self.ctx.atlas.cluster_glyph(cluster).is_none() && seen_clusters.insert(cluster.clone()) {
-                            unknown_clusters.push(cluster.clone());
-                        }
-                    } else {
-                        let c = cell.c;
-                        if c == ' ' || c == '\0' {
-                            continue;
-                        }
-                        // Regular glyph is always needed (non-italic cells, and the
-                        // synthetic-shear fallback for chars with no italic form).
-                        if self.ctx.atlas.glyph(c).is_none() && seen_chars.insert(c) {
-                            unknown_chars.push(c);
-                        }
-                        if has_italic
-                            && cell.attrs.contains(CellAttrs::ITALIC)
-                            && self.ctx.atlas.italic_glyph(c).is_none()
-                            && seen_italic.insert(c)
-                        {
-                            unknown_italic_chars.push(c);
-                        }
-                    }
-                }
-            }
-        }
-
-        // Pass 2: rasterize unknowns
-        for c in unknown_chars {
-            self.ctx.atlas.rasterize_char(c);
-        }
-        for c in unknown_italic_chars {
-            self.ctx.atlas.rasterize_italic_char(c);
-        }
-        for cluster in unknown_clusters {
-            self.ctx.atlas.rasterize_cluster(&cluster);
-        }
 
         // Pass 3: build vertices
         // Faded only when the pane lost the focus AND the caller asked for the
@@ -396,15 +456,14 @@ impl PaneBuild<'_> {
         let cell_w = self.ctx.atlas.cell_width;
         let cell_h = self.ctx.atlas.cell_height;
         let baseline_from_top = self.ctx.atlas.baseline_from_top();
-        let atlas_w = self.ctx.atlas.atlas_width as f32;
-        let atlas_h = self.ctx.atlas.atlas_height as f32;
         let ox = vp.x + self.ctx.h_padding();
         let oy = vp.y;
 
         // Push content to bottom when screen isn't full (single source of truth in Terminal)
         let y_offset = content_y_offset(term.rows, term.y_offset_rows(), cell_h, vp.height);
 
-        let mut vertices = Vec::with_capacity(display.len() * term.cols as usize * 6);
+        let mut vertices = std::mem::take(&mut self.scratch);
+        vertices.clear();
 
         // Absolute line the first drawn row sits on: what anything that bands a
         // row by its index needs — the text selection, and the transient
@@ -418,6 +477,7 @@ impl PaneBuild<'_> {
         };
 
         // Pass 1: backgrounds + selection highlights (under text)
+        let mut runs = Vec::new();
         for (row_idx, line) in display.iter().enumerate() {
             let abs_line = (abs_line_base + row_idx as i64) as usize;
             let y = (oy + y_offset + row_idx as f32 * cell_h).round();
@@ -426,18 +486,20 @@ impl PaneBuild<'_> {
             // coloured band is a single rectangle, not one per column. Covers
             // exactly the union of the per-cell quads it replaces.
             let cols = (term.cols as usize).min(line.len());
-            for (start, end, bg) in bg_runs(&line[..cols], self.style.bg_color_u8) {
+            bg_runs_into(&line[..cols], self.style.bg_color_u8, &mut runs);
+            for &(start, end, bg) in &runs {
                 let x = (ox + start as f32 * cell_w).round();
                 let x_end = (ox + (end - 1) as f32 * cell_w).round() + cell_w;
                 push_bg_quad(&mut vertices, x, y, x_end - x, cell_h, crate::terminal::color_to_f32(bg));
             }
 
-            // Selection highlight (on top of every cell bg of the row, under glyphs)
+            // Selection highlight (on top of every cell bg of the row, under
+            // glyphs): the row's selected columns, one quad per stretch of
+            // cells whose quads touch (`touching_cell_runs`).
             if has_selection {
-                for col_idx in 0..term.cols as usize {
-                    if term.is_selected(abs_line, col_idx as u16) {
-                        let x = (ox + col_idx as f32 * cell_w).round();
-                        push_bg_quad(&mut vertices, x, y, cell_w, cell_h, self.style.selection_color);
+                if let Some((lo, hi)) = term.selected_cols(abs_line) {
+                    for (x, x_end) in touching_cell_runs(ox, cell_w, lo as usize, hi as usize) {
+                        push_bg_quad(&mut vertices, x, y, x_end - x, cell_h, self.style.selection_color);
                     }
                 }
             }
@@ -480,6 +542,8 @@ impl PaneBuild<'_> {
             if paste_rows[row_idx] == RowPaint::Hidden {
                 continue;
             }
+            // The row's top edge, the same for every cell of it.
+            let row_y = (oy + y_offset + row_idx as f32 * cell_h).round();
             for col_idx in 0..term.cols as usize {
                 let cell = if col_idx < line.len() {
                     &line[col_idx]
@@ -492,7 +556,7 @@ impl PaneBuild<'_> {
                 // spaces (and wide-char continuation cells) stay continuous.
                 if cell.attrs.intersects(CellAttrs::UNDERLINE | CellAttrs::STRIKETHROUGH) {
                     let lx = (ox + col_idx as f32 * cell_w).round();
-                    let ly = (oy + y_offset + row_idx as f32 * cell_h).round();
+                    let ly = row_y;
                     let rule_fg = fade_toward(crate::terminal::color_to_f32(cell.fg), self.style.bg_color, text_fade);
                     let thickness = (cell_h * 0.07).max(1.0).round();
                     if cell.attrs.contains(CellAttrs::UNDERLINE) {
@@ -519,25 +583,31 @@ impl PaneBuild<'_> {
                 // face, or a char with no italic form like box-drawing) we fall
                 // back to the upright glyph and shear it synthetically below.
                 let mut real_italic = false;
+                let atlas = &mut self.ctx.atlas;
                 let glyph = if let Some(ref cluster) = cell.cluster {
-                    match self.ctx.atlas.cluster_glyph(cluster) {
-                        Some(g) => *g,
+                    match atlas.cluster_glyph(cluster).copied().or_else(|| atlas.rasterize_cluster(cluster)) {
+                        Some(g) => g,
                         None => continue,
                     }
                 } else if cell.attrs.contains(CellAttrs::ITALIC) {
-                    match self.ctx.atlas.italic_glyph(c) {
+                    let italic = match atlas.italic_glyph(c).copied() {
+                        Some(g) => Some(g),
+                        None if has_italic => atlas.rasterize_italic_char(c),
+                        None => None,
+                    };
+                    match italic {
                         Some(g) => {
                             real_italic = true;
-                            *g
+                            g
                         }
-                        None => match self.ctx.atlas.glyph(c) {
-                            Some(g) => *g,
+                        None => match atlas.glyph(c).copied().or_else(|| atlas.rasterize_char(c)) {
+                            Some(g) => g,
                             None => continue,
                         },
                     }
                 } else {
-                    match self.ctx.atlas.glyph(c) {
-                        Some(g) => *g,
+                    match atlas.glyph(c).copied().or_else(|| atlas.rasterize_char(c)) {
+                        Some(g) => g,
                         None => continue,
                     }
                 };
@@ -547,14 +617,16 @@ impl PaneBuild<'_> {
                 }
 
                 let gx = (ox + col_idx as f32 * cell_w).round();
-                let gy = (oy + y_offset + row_idx as f32 * cell_h).round();
+                let gy = row_y;
                 let gw = glyph.width as f32;
                 let gh = glyph.height as f32;
 
-                let tx = glyph.x as f32 / atlas_w;
-                let ty = glyph.y as f32 / atlas_h;
-                let tw = glyph.width as f32 / atlas_w;
-                let th = glyph.height as f32 / atlas_h;
+                // Atlas pixels; the vertex shader divides by the atlas size,
+                // so an atlas that grows leaves this build valid.
+                let tx = glyph.x as f32;
+                let ty = glyph.y as f32;
+                let tw = glyph.width as f32;
+                let th = glyph.height as f32;
 
                 let alpha = if glyph.is_color { 2.0 } else { 1.0 };
                 // Inside a tagged block, text that carries no colour of its own takes the
@@ -986,6 +1058,7 @@ mod tests {
 
     fn pane(t: TerminalState, vp: PaneViewport) -> PaneRenderData {
         PaneRenderData {
+            signals: t.signals(),
             terminal: Arc::new(RwLock::new(t)),
             viewport: vp,
             shell_ready: true,
@@ -1153,7 +1226,7 @@ mod tests {
         let t = terminal();
         let mut zones = Vec::new();
         let mut build = |vp: PaneViewport| {
-            PaneBuild { ctx: &mut ctx, style: &style, dim_unfocused: false, hovered_url: None, hovered_url_text: None, zones: &mut zones }
+            PaneBuild { ctx: &mut ctx, style: &style, dim_unfocused: false, hovered_url: None, hovered_url_text: None, zones: &mut zones, scratch: Vec::new() }
                 .build_vertices(&t, &vp, true, true, true, None, PaneAttention::None, 0, 7, None, false)
         };
         let in_place = build(vp_at(100.5, 30.0));

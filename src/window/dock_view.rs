@@ -465,10 +465,16 @@ fn build(mtm: MainThreadMarker) -> DockedView {
     DockedView { root, title, scroll, list, target, controls, key: RefCell::new(String::new()), width: Cell::new(0.0), top_frames: Cell::new(0) }
 }
 
+/// What decides whether a docked view's cards are built again: the view's
+/// version, its width to the point, which cards are locked, the error shown.
+fn dock_key(version: u64, width: CGFloat, locks: &[bool], error: Option<&(String, u32, String)>) -> String {
+    format!("{}|{:.0}|{:?}|{:?}", version, width, locks, error)
+}
+
 impl DockedView {
     /// Draw `view` (rebuilding its cards only when something changed), or
     /// just its header bar when `collapsed`.
-    fn update(&self, mtm: MainThreadMarker, view: &View, width: CGFloat, collapsed: bool) {
+    fn update(&self, mtm: MainThreadMarker, view: &View, version: u64, width: CGFloat, collapsed: bool) {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         let n = view.cards.len();
         let count = if n == 1 { "1 card".to_string() } else { format!("{} cards", n) };
@@ -477,13 +483,9 @@ impl DockedView {
         self.scroll.setHidden(collapsed);
         let error = ui_error(&view.view_id);
         let locks: Vec<bool> = view.cards.iter().map(|c| c.locked(now)).collect();
-        let key = format!(
-            "{}|{:.0}|{:?}|{:?}",
-            serde_json::to_string(&view.cards).unwrap_or_default(),
-            width,
-            locks,
-            error
-        );
+        // The cards stand for themselves through the view's version
+        // (`Pane::set_ui_view`): equal versions, equal cards.
+        let key = dock_key(version, width, &locks, error.as_ref());
         prune_edits(view);
         {
             let mut c = self.controls.borrow_mut();
@@ -766,7 +768,7 @@ impl KovaView {
         let scale = self.backing_scale();
         let height_pt = self.frame().size.height;
         let panes_vp = self.panes_viewport();
-        let mut placed: Vec<(PaneId, CGRect, bool, View)> = Vec::new();
+        let mut placed: Vec<(PaneId, CGRect, bool, View, u64)> = Vec::new();
         let mut showing: Vec<PaneId> = Vec::new();
         let mut alive: Vec<PaneId> = Vec::new();
         {
@@ -783,7 +785,7 @@ impl KovaView {
                 tab.for_each_dock(panes_vp, &mut |pane, split| {
                     if let Some(view) = pane.ui_view.borrow().clone() {
                         let v = split.view;
-                        placed.push((pane.id, pixel_rect_to_points(v.x, v.y, v.width, v.height, scale, height_pt), split.collapsed, view));
+                        placed.push((pane.id, pixel_rect_to_points(v.x, v.y, v.width, v.height, scale, height_pt), split.collapsed, view, pane.ui_view_version.get()));
                     }
                 });
             }
@@ -839,11 +841,11 @@ impl KovaView {
         }
         for (id, view) in docks.iter() {
             match placed.iter().find(|(p, ..)| p == id).filter(|_| !overlay) {
-                Some((_, rect, collapsed, doc)) => {
+                Some((_, rect, collapsed, doc, version)) => {
                     if view.root.frame() != *rect {
                         view.root.setFrame(*rect);
                     }
-                    view.update(mtm, doc, rect.size.width, *collapsed);
+                    view.update(mtm, doc, *version, rect.size.width, *collapsed);
                     view.root.setHidden(false);
                 }
                 None => view.root.setHidden(true),
@@ -924,7 +926,7 @@ impl KovaView {
                 }),
                 _ => None,
             };
-            *pane.ui_view.borrow_mut() = view;
+            pane.set_ui_view(view);
             pane.dock.replace(dock) != dock
         };
         if changed_dock {

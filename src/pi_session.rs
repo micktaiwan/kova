@@ -26,7 +26,6 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
@@ -41,7 +40,6 @@ const MAX_ANCESTRY_DEPTH: usize = 3;
 /// `for_shell` is asked once per pane and per tick; the answer costs a child-list
 /// read plus one environment read per child. Same cache length as the other two
 /// agents.
-const CACHE_TTL: Duration = Duration::from_secs(1);
 
 /// Name `argv[0]` reports for the CLI.
 const PROCESS_NAME: &str = "pi";
@@ -55,8 +53,6 @@ pub struct Session {
     pub name: Option<String>,
 }
 
-/// The process scan's last answer, valid for `CACHE_TTL`.
-static CACHE: Mutex<Option<(Instant, HashMap<u32, Session>)>> = Mutex::new(None);
 
 /// Conversation ids learned from the environment of a `pi`'s children, kept per
 /// process so a pane whose commands have all finished still knows its session:
@@ -585,13 +581,14 @@ pub(crate) fn parent_of(pid: u32) -> Option<u32> {
 }
 
 /// Map "ancestor PID → Pi session" over the live Pi processes.
-fn scan_uncached() -> HashMap<u32, Session> {
+pub(crate) fn scan_pids(pids: &[u32]) -> HashMap<u32, Session> {
     let mut map = HashMap::new();
     let own_pid = std::process::id();
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
 
-    let pids: Vec<u32> = live_pids()
-        .into_iter()
+    let pids: Vec<u32> = pids
+        .iter()
+        .copied()
         .filter(|&pid| process_name(pid).is_some_and(|name| RUNTIMES.contains(&name.as_str())))
         .collect();
     {
@@ -628,49 +625,37 @@ fn scan_uncached() -> HashMap<u32, Session> {
     map
 }
 
-/// The Pi session running under `shell_pid`, if any. Shares the process scan's
-/// one-second cache with every other pane, like the Codex side.
-pub fn for_shell(shell_pid: u32) -> Option<Session> {
-    let mut cache = CACHE.lock();
-    let fresh = cache
-        .as_ref()
-        .is_some_and(|(at, _)| at.elapsed() < CACHE_TTL);
-    if !fresh {
-        *cache = Some((Instant::now(), scan_uncached()));
+/// The processes under a shell that `detect` looks at, with their argument
+/// and environment blob: its children, then its children's children (a
+/// launcher script may sit in between), in that order. Read once per pane
+/// and shared by the Pi and omp probes, which used to walk the tree each.
+pub(crate) fn shell_descendants(shell_pid: u32) -> Vec<(u32, Vec<u8>)> {
+    let mut out = Vec::new();
+    let level1 = children_of(shell_pid);
+    let mut level2 = Vec::new();
+    for &pid in &level1 {
+        let Some(blob) = args_and_env_of(pid) else { continue };
+        out.push((pid, blob));
+        level2.extend(children_of(pid));
     }
-    let mut guard = cache
-        .as_ref()
-        .and_then(|(_, map)| map.get(&shell_pid).cloned());
-    // A pane that just started `pi` must not wait for the scan's next second, and
-    // a pane that closed it must stop claiming it: ask the live machine directly
-    // when the cached answer says nothing.
-    if guard.is_none() {
-        guard = detect(shell_pid);
+    for pid in level2 {
+        if let Some(blob) = args_and_env_of(pid) {
+            out.push((pid, blob));
+        }
     }
-    guard
+    out
 }
 
-/// Look for Pi under `shell_pid` without the cache: its children, then its
-/// children's children (a launcher script may sit in between).
-fn detect(shell_pid: u32) -> Option<Session> {
+/// Look for Pi among `descendants` (`shell_descendants`), without the scan:
+/// a pane that just started `pi` must not wait for the next scan, and one
+/// that closed it must stop claiming it. The first match decides, as the
+/// walk it replaces did.
+pub(crate) fn detect(descendants: &[(u32, Vec<u8>)]) -> Option<Session> {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-    let mut frontier = children_of(shell_pid);
-    for _ in 0..2 {
-        let mut next = Vec::new();
-        for pid in frontier {
-            let Some(blob) = args_and_env_of(pid) else {
-                continue;
-            };
-            if is_pi_process(&blob) {
-                let info = bsd_info(pid)?;
-                let cwd = cwd_of(pid)?;
-                return session_of(pid, info.pbi_start_tvsec, &cwd, &home);
-            }
-            next.extend(children_of(pid));
-        }
-        frontier = next;
-    }
-    None
+    let (pid, _) = descendants.iter().find(|(_, blob)| is_pi_process(blob))?;
+    let info = bsd_info(*pid)?;
+    let cwd = cwd_of(*pid)?;
+    session_of(*pid, info.pbi_start_tvsec, &cwd, &home)
 }
 
 /// The command line that reopens `session_id`, keeping the other flags the pane
@@ -733,6 +718,7 @@ fn strip_session_flags(cmd: &str) -> Vec<String> {
     }
     out
 }
+
 
 #[cfg(test)]
 mod tests {

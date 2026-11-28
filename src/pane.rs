@@ -1932,6 +1932,10 @@ pub struct Pane {
     /// The view this pane shows (docked, or the whole pane for a UI pane).
     /// Saved with the pane record: it is the only copy.
     pub ui_view: std::cell::RefCell<Option<crate::pane_ui::View>>,
+    /// Stamp of the view last set (`set_ui_view`), from a process-wide
+    /// counter: the docked view rebuilds its cards when it moves, where it
+    /// used to serialize every card to JSON on every tick to find out.
+    pub ui_view_version: Cell<u64>,
     /// A UI pane (§ 3.2): no terminal, the view takes the whole rectangle.
     pub ui_pane: Cell<bool>,
     /// Stable identity across relaunches (pane ids change): links a UI pane
@@ -2047,6 +2051,14 @@ impl std::ops::Deref for Pane {
 }
 
 impl Pane {
+    /// Replace the view this pane shows, stamping it with a new version
+    /// (`ui_view_version`). Every change of its cards goes through here.
+    pub fn set_ui_view(&self, view: Option<crate::pane_ui::View>) {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        *self.ui_view.borrow_mut() = view;
+        self.ui_view_version.set(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    }
+
     pub fn spawn(cols: u16, rows: u16, config: &Config, working_dir: Option<&str>) -> Result<Self, Box<dyn std::error::Error>> {
         Ok(Self::new(Surface::spawn(cols, rows, config, working_dir)?))
     }
@@ -2077,6 +2089,7 @@ impl Pane {
             last_seen: Cell::new(0),
             dock: Cell::new(None),
             ui_view: std::cell::RefCell::new(None),
+            ui_view_version: Cell::new(0),
             ui_pane: Cell::new(false),
             uid: std::cell::RefCell::new(String::new()),
         }
@@ -2905,6 +2918,22 @@ mod tests {
         assert!(pane.is_awaiting());
         assert!(pane.has_agent_session());
         assert!(!pane.is_idle_agent_unseen(), "the Cmd+J read flag survives an unprobed pass");
+    }
+
+    #[test]
+    fn every_view_set_on_a_pane_gets_a_new_version() {
+        let (p, _f) = super::Pane::capture(10, 2);
+        let doc = crate::decision_card::ViewDoc { version: 1, title: "t".into(), cards: Vec::new(), close_when_empty: false };
+        let view = crate::pane_ui::View::new("v".into(), doc, crate::pane_ui::Placement::DockBottom, 0.4, crate::ask::Asker::default());
+        let v0 = p.ui_view_version.get();
+        p.set_ui_view(Some(view.clone()));
+        let v1 = p.ui_view_version.get();
+        assert_ne!(v1, v0);
+        // Even the same view again: the docked list cannot tell, so it rebuilds.
+        p.set_ui_view(Some(view));
+        assert_ne!(p.ui_view_version.get(), v1);
+        p.set_ui_view(None);
+        assert!(p.ui_view.borrow().is_none());
     }
 
     #[test]

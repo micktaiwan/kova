@@ -26,7 +26,7 @@ vertex VertexOut vertex_main(
     uint vid [[vertex_id]],
     const device Vertex* vertices [[buffer(0)]],
     const device float2& viewport_size [[buffer(1)]],
-    const device float2& atlas_size [[buffer(2)]]
+    constant float2& atlas_size [[buffer(2)]]
 ) {
     VertexOut out;
     Vertex v = vertices[vid];
@@ -37,7 +37,11 @@ vertex VertexOut vertex_main(
     ndc.y = 1.0 - (v.position.y / viewport_size.y) * 2.0;
 
     out.position = float4(ndc, 0.0, 1.0);
-    out.tex_coords = v.tex_coords;
+    // Texture coordinates come in atlas pixels: normalized here, with the
+    // correctly rounded division the CPU used to do, so they are the same
+    // values and an atlas that grows invalidates no vertex.
+    out.tex_coords = float2(precise::divide(v.tex_coords.x, atlas_size.x),
+                            precise::divide(v.tex_coords.y, atlas_size.y));
     out.color = v.color;
     out.bg_color = v.bg_color;
 

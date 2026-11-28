@@ -544,6 +544,7 @@ impl LibPane {
         let (has_completion, has_bell) = self.attention.get();
         PaneRenderData {
             terminal: s.terminal.clone(),
+            signals: s.terminal.read().signals(),
             // The layer renderer fills it in from the drawable.
             viewport: PaneViewport { x: 0.0, y: 0.0, width: 0.0, height: 0.0 },
             shell_ready: s.is_ready(),
@@ -577,7 +578,7 @@ impl LibPane {
         // The filter draws on every frame: no need to build its data to know.
         let filter_data = filter_open.then(|| crate::renderer::FilterRenderData {
             query: String::new(),
-            matches: Vec::new(),
+            matches: &[],
             selected: 0,
             hint: None,
         });
@@ -597,7 +598,8 @@ impl LibPane {
         }
         let data = self.render_data();
         let hover = self.hovered_url.borrow();
-        let filter_data = self.filter.borrow().as_ref().map(FilterState::render_data);
+        let filter_guard = self.filter.borrow();
+        let filter_data = filter_guard.as_ref().map(FilterState::render_data);
         let extras = PaneExtras {
             hovered_url: hover.as_ref().map(|(segments, url)| (segments.as_slice(), url.as_str())),
             filter: filter_data.as_ref(),

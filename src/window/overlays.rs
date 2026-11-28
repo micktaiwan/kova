@@ -63,10 +63,10 @@ impl FilterState {
     /// What the renderer draws for this filter. The recall hint shows only
     /// while the input is empty and there is something to recall: once the
     /// user types, the match count is the useful number.
-    pub(crate) fn render_data(&self) -> crate::renderer::FilterRenderData {
+    pub(crate) fn render_data(&self) -> crate::renderer::FilterRenderData<'_> {
         crate::renderer::FilterRenderData {
             query: self.query.clone(),
-            matches: self.matches.clone(),
+            matches: &self.matches,
             selected: self.selected,
             hint: (self.query.is_empty()
                 && !crate::search_history::is_empty(crate::search_history::Scope::Filter))
@@ -524,7 +524,7 @@ impl KovaView {
             input: current_title,
             cursor,
         });
-        self.mark_dirty();
+        self.request_frame();
     }
 
     pub(super) fn handle_rename_tab_key(&self, event: &NSEvent) {
@@ -554,7 +554,7 @@ impl KovaView {
                     // Escape → cancel rename
                     *rename = None;
                     drop(rename);
-                    self.mark_dirty();
+                    self.request_frame();
                     return;
                 }
                 '\r' => {
@@ -572,7 +572,7 @@ impl KovaView {
                         tab.custom_title = new_title;
                     }
                     drop(tabs);
-                    self.mark_dirty();
+                    self.request_frame();
                     return;
                 }
                 '\u{7F}' | '\u{08}' => {
@@ -598,7 +598,7 @@ impl KovaView {
             }
         }
         drop(rename);
-        self.mark_dirty();
+        self.request_frame();
     }
 
     pub(super) fn start_rename_pane(&self) {
@@ -619,7 +619,7 @@ impl KovaView {
             input: current_title,
             cursor,
         });
-        self.mark_dirty();
+        self.request_frame();
     }
 
     pub(super) fn handle_rename_pane_key(&self, event: &NSEvent) {
@@ -649,7 +649,7 @@ impl KovaView {
                     // Escape → cancel rename
                     *rename = None;
                     drop(rename);
-                    self.mark_dirty();
+                    self.request_frame();
                     return;
                 }
                 '\r' => {
@@ -669,7 +669,7 @@ impl KovaView {
                         }
                     }
                     drop(tabs);
-                    self.mark_dirty();
+                    self.request_frame();
                     return;
                 }
                 '\u{7F}' | '\u{08}' => {
@@ -695,7 +695,7 @@ impl KovaView {
             }
         }
         drop(rename);
-        self.mark_dirty();
+        self.request_frame();
     }
 
     pub(super) fn handle_filter_click(&self, _px: f32, py: f32) {

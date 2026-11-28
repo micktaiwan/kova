@@ -137,6 +137,10 @@ pub struct KovaViewIvars {
     recent_projects: RefCell<Option<RecentProjectsState>>,
     /// Countdown frames for "⌘? for help" hint in global status bar (fps * 3).
     help_hint_frames: Cell<u32>,
+    /// The window asked for a frame (`request_frame`): something only the
+    /// bars or an overlay show changed. Read by the renderer's skip test next
+    /// to the panes' dirty flags, cleared once a frame is drawn.
+    needs_frame: Cell<bool>,
     /// "Send Tab to Window" overlay state.
     send_to_window: RefCell<Option<SendToWindowState>>,
     /// "Merge Tab" overlay state.
@@ -425,12 +429,12 @@ define_class!(
             if event.keyCode() == 0x35 {
                 if self.ivars().show_help.get() {
                     self.ivars().show_help.set(false);
-                    self.mark_dirty();
+                    self.request_frame();
                     return;
                 }
                 if self.ivars().show_mem_report.get() {
                     self.ivars().show_mem_report.set(false);
-                    self.mark_dirty();
+                    self.request_frame();
                     return;
                 }
             }
@@ -538,7 +542,7 @@ define_class!(
             // When help overlay is shown, close it first then let the action through
             if self.ivars().show_help.get() {
                 self.ivars().show_help.set(false);
-                self.mark_dirty();
+                self.request_frame();
                 if matches!(keybindings.window_map.get(&combo), Some(Action::ToggleHelp)) || event.keyCode() == 0x35 {
                     return objc2::runtime::Bool::YES;
                 }
@@ -548,7 +552,7 @@ define_class!(
             // When mem report overlay is shown, close it first then let the action through
             if self.ivars().show_mem_report.get() {
                 self.ivars().show_mem_report.set(false);
-                self.mark_dirty();
+                self.request_frame();
                 if matches!(keybindings.window_map.get(&combo), Some(Action::MemReport)) || event.keyCode() == 0x35 {
                     return objc2::runtime::Bool::YES;
                 }
@@ -594,7 +598,7 @@ define_class!(
                 if had_hover {
                     *self.ivars().hovered_url.borrow_mut() = None;
                     NSCursor::arrowCursor().set();
-                    self.mark_dirty();
+                    self.request_frame();
                 }
             }
         }
@@ -870,10 +874,14 @@ define_class!(
             }
             if self.ivars().drag_dock.get().is_some() {
                 self.ivars().drag_dock.set(None);
+                self.update_pointer_cursor(event);
                 return;
             }
             if self.ivars().drag_separator.get().is_some() {
                 self.ivars().drag_separator.set(None);
+                // Released off the separator: no mouseMoved comes until the
+                // pointer moves again, so the shape is decided here.
+                self.update_pointer_cursor(event);
                 return;
             }
             // Reported to the app under the pointer, if it asked
@@ -904,7 +912,7 @@ define_class!(
                     tab.redraw_subject_color(&name);
                 }
             }
-            self.mark_dirty();
+            self.request_frame();
         }
 
         #[unsafe(method(tabColorSelected:))]
@@ -921,7 +929,7 @@ define_class!(
                 };
             }
             drop(tabs);
-            self.mark_dirty();
+            self.request_frame();
         }
 
         #[unsafe(method(rightMouseDown:))]
@@ -951,18 +959,30 @@ define_class!(
 
         #[unsafe(method(mouseMoved:))]
         fn mouse_moved(&self, event: &NSEvent) {
-            // Reported to the app if it tracks all motion (mode 1003)
+            // Reported to the app if it tracks all motion (mode 1003). The
+            // pointer shape is ours either way: skipping it here left the
+            // resize cursor stuck over a pane whose app tracks motion.
             if let Some((pane, vp)) = self.pane_at_event(event) {
                 if let Some(cell) = self.cell_size() {
                     let result = self.ivars().input.mouse(self, event, MouseAction::Move, pane, self.pane_origin(&vp), cell);
                     if result == MouseResult::Reported {
+                        self.update_pointer_cursor(event);
                         return;
                     }
                 }
             }
-            self.update_separator_cursor(event);
             self.update_hovered_url(event);
             self.update_tooltip(event);
+            self.update_pointer_cursor(event);
+        }
+
+        /// The pointer left the view: whatever shape we set (resize, hand)
+        /// must not follow it outside.
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _event: &NSEvent) {
+            if self.ivars().drag_separator.get().is_none() && self.ivars().drag_dock.get().is_none() {
+                NSCursor::arrowCursor().set();
+            }
         }
 
         #[unsafe(method(updateTrackingAreas))]
@@ -974,6 +994,7 @@ define_class!(
             }
             // Add new one covering entire view
             let options = NSTrackingAreaOptions::MouseMoved
+                | NSTrackingAreaOptions::MouseEnteredAndExited
                 | NSTrackingAreaOptions::ActiveInKeyWindow
                 | NSTrackingAreaOptions::InVisibleRect;
             let area = unsafe {
@@ -1032,6 +1053,7 @@ impl KovaView {
             send_to_window: RefCell::new(None),
             merge_tab: RefCell::new(None),
             help_hint_frames: Cell::new(180), // updated in setup_metal
+            needs_frame: Cell::new(true),
             resize_feedback: Cell::new(None),
             transient_status: RefCell::new(None),
             bookmark_keys: RefCell::new(crate::bookmarks::keys(&crate::bookmarks::load().items)),
@@ -1169,7 +1191,7 @@ impl KovaView {
             renderer.write().set_mem_report(report);
         }
         self.ivars().show_mem_report.set(true);
-        self.mark_dirty();
+        self.request_frame();
     }
 
     /// Force a repaint of the focused pane — workaround for occasional display
@@ -1227,54 +1249,40 @@ impl KovaView {
         Some(unsafe { &*(pane as *const Pane) })
     }
 
-    /// Update mouse cursor when hovering over a separator (±3px tolerance).
-    fn update_separator_cursor(&self, event: &NSEvent) {
+    /// The pointer shape at the event's position, decided in one place:
+    /// resize over a separator or dock edge, hand over a Cmd-hovered URL,
+    /// arrow everywhere else. Every branch sets a shape, so none can stay
+    /// behind from a previous position.
+    fn update_pointer_cursor(&self, event: &NSEvent) {
         let (px, py) = self.event_to_pixel(event);
+        #[allow(deprecated)]
+        match self.separator_cursor_at(px, py) {
+            Some(SeparatorAxis::Vertical) => NSCursor::resizeLeftRightCursor().set(),
+            Some(SeparatorAxis::Horizontal) => NSCursor::resizeUpDownCursor().set(),
+            None if self.ivars().hovered_url.borrow().is_some() => NSCursor::pointingHandCursor().set(),
+            None => NSCursor::arrowCursor().set(),
+        }
+    }
+
+    /// Which resize shape the pointer at `(px, py)` calls for, if it sits on
+    /// a dock edge or a split separator (±3px tolerance).
+    fn separator_cursor_at(&self, px: f32, py: f32) -> Option<SeparatorAxis> {
         if let Some(drag) = self.hit_test_dock_edge(px, py) {
-            #[allow(deprecated)]
-            match drag.side {
-                crate::pane::DockSide::Bottom => NSCursor::resizeUpDownCursor().set(),
-                crate::pane::DockSide::Right => NSCursor::resizeLeftRightCursor().set(),
-            }
-            return;
+            return Some(match drag.side {
+                crate::pane::DockSide::Bottom => SeparatorAxis::Horizontal,
+                crate::pane::DockSide::Right => SeparatorAxis::Vertical,
+            });
         }
         let tabs = self.ivars().tabs.borrow();
-        let idx = self.ivars().active_tab.get();
-        let tab = match tabs.get(idx) {
-            Some(t) => t,
-            None => return,
-        };
-        // Only check if we have splits
+        let tab = tabs.get(self.ivars().active_tab.get())?;
         if tab.columns.len() < 2 && tab.columns.first().map_or(true, |c| c.panes.len() == 1) {
-            return;
+            return None;
         }
         let vp = self.panes_viewport_for_tab(tab);
         let mut seps = Vec::new();
         tab.collect_separator_info(vp, &mut seps);
         drop(tabs);
-
-        let scale = self.backing_scale();
-        let tolerance = 3.0 * scale;
-
-        for sep in &seps {
-            if sep.is_column_sep {
-                if (px - sep.pos).abs() < tolerance && py >= sep.cross_start && py <= sep.cross_end
-                {
-                    #[allow(deprecated)]
-                    NSCursor::resizeLeftRightCursor().set();
-                    return;
-                }
-            } else {
-                if (py - sep.pos).abs() < tolerance && px >= sep.cross_start && px <= sep.cross_end
-                {
-                    #[allow(deprecated)]
-                    NSCursor::resizeUpDownCursor().set();
-                    return;
-                }
-            }
-        }
-        // Not hovering any separator — reset to arrow
-        NSCursor::arrowCursor().set();
+        separator_axis_at(&seps, px, py, 3.0 * self.backing_scale())
     }
 
     /// Update hovered URL state based on mouse position.
@@ -1332,7 +1340,7 @@ impl KovaView {
             if had_hover {
                 *self.ivars().hovered_url.borrow_mut() = None;
                 NSCursor::arrowCursor().set();
-                self.mark_dirty();
+                self.request_frame();
             }
             return;
         }
@@ -1353,7 +1361,7 @@ impl KovaView {
                 if had_hover {
                     *self.ivars().hovered_url.borrow_mut() = None;
                     NSCursor::arrowCursor().set();
-                    self.mark_dirty();
+                    self.request_frame();
                 }
                 return;
             }
@@ -1372,7 +1380,7 @@ impl KovaView {
                 if changed {
                     *self.ivars().hovered_url.borrow_mut() = Some((pane.id, segments, url));
                     NSCursor::pointingHandCursor().set();
-                    self.mark_dirty();
+                    self.request_frame();
                 }
                 return;
             }
@@ -1382,7 +1390,7 @@ impl KovaView {
         if had_hover {
             *self.ivars().hovered_url.borrow_mut() = None;
             NSCursor::arrowCursor().set();
-            self.mark_dirty();
+            self.request_frame();
         }
     }
 
@@ -1397,7 +1405,7 @@ impl KovaView {
         if r.active_tooltip != new_tooltip {
             r.active_tooltip = new_tooltip;
             drop(r);
-            self.mark_dirty();
+            self.request_frame();
         }
     }
 
@@ -1408,7 +1416,7 @@ impl KovaView {
             remaining_frames: frames,
             label,
         });
-        self.mark_dirty();
+        self.request_frame();
     }
 
     /// The working directory of a pane held by this window, whichever tab it
@@ -1532,7 +1540,7 @@ impl KovaView {
     /// Re-read the anchor cache the status bars paint from, and repaint.
     pub(super) fn refresh_anchor_keys(&self, anchors: &crate::anchors::Anchors) {
         *self.ivars().anchor_keys.borrow_mut() = crate::anchors::keys(&anchors.items);
-        self.mark_dirty();
+        self.request_frame();
     }
 
     /// Bookmark or un-bookmark the conversation of `pane_id`, whichever tab of
@@ -1564,7 +1572,7 @@ impl KovaView {
             .map(|c| c.terminal.fps)
             .unwrap_or(60) as u32;
         *self.ivars().transient_status.borrow_mut() = Some((msg.to_string(), fps * 2));
-        self.mark_dirty();
+        self.request_frame();
     }
 
     /// Activate the tab containing `tab_id`. Returns true if found.
@@ -1645,14 +1653,14 @@ impl KovaView {
         match action {
             Action::ToggleHelp => {
                 self.ivars().show_help.set(true);
-                self.mark_dirty();
+                self.request_frame();
             }
             Action::ToggleFilter => self.toggle_filter(),
             Action::MemReport => {
                 let showing = self.ivars().show_mem_report.get();
                 if showing {
                     self.ivars().show_mem_report.set(false);
-                    self.mark_dirty();
+                    self.request_frame();
                 } else {
                     self.show_mem_report_overlay();
                 }
@@ -2043,9 +2051,28 @@ impl KovaView {
         } else if let Some(state) = self.ivars().rename_pane.borrow_mut().as_mut() {
             insert(&mut state.input, &mut state.cursor);
         }
-        self.mark_dirty();
+        self.request_frame();
     }
 
+    /// Ask for a frame without touching any pane: for a change only the bars
+    /// or an overlay show (a key in Cmd+P, a hover, a flash). The focused
+    /// pane keeps its cached build, where `mark_dirty` would rebuild it.
+    pub(super) fn request_frame(&self) {
+        self.ivars().needs_frame.set(true);
+    }
+
+    /// Taken by the tick: whether a frame was asked for since the last one.
+    pub(super) fn frame_requested(&self) -> bool {
+        self.ivars().needs_frame.get()
+    }
+
+    pub(super) fn clear_frame_request(&self) {
+        self.ivars().needs_frame.set(false);
+    }
+
+    /// The focused pane's content changed: its terminal is marked dirty and
+    /// rebuilt on the next frame. For a change only the window chrome shows,
+    /// `request_frame`.
     pub(super) fn mark_dirty(&self) {
         if let Some(pane) = self.focused_pane() {
             // read_recursive: callers may already hold a read guard on this terminal,
@@ -2358,9 +2385,58 @@ pub fn create_window(
     window
 }
 
+/// The resize shape a separator calls for: a vertical line resizes
+/// left/right, a horizontal one up/down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SeparatorAxis {
+    Vertical,
+    Horizontal,
+}
+
+/// The separator under `(px, py)` within `tolerance` pixels, if any.
+fn separator_axis_at(
+    seps: &[crate::pane::SeparatorInfo],
+    px: f32,
+    py: f32,
+    tolerance: f32,
+) -> Option<SeparatorAxis> {
+    seps.iter().find_map(|sep| {
+        let (along, across) = if sep.is_column_sep { (px, py) } else { (py, px) };
+        let hit = (along - sep.pos).abs() < tolerance
+            && across >= sep.cross_start
+            && across <= sep.cross_end;
+        hit.then_some(if sep.is_column_sep { SeparatorAxis::Vertical } else { SeparatorAxis::Horizontal })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sep(pos: f32, column: bool) -> crate::pane::SeparatorInfo {
+        crate::pane::SeparatorInfo {
+            pos,
+            cross_start: 0.0,
+            cross_end: 100.0,
+            is_column_sep: column,
+            parent_dim: 200.0,
+            column_sep_index: None,
+            col_index: 0,
+            row_sep_index: None,
+        }
+    }
+
+    #[test]
+    fn separator_axis_is_none_off_every_separator() {
+        let seps = [sep(50.0, true), sep(30.0, false)];
+        assert_eq!(separator_axis_at(&seps, 50.0, 10.0, 3.0), Some(SeparatorAxis::Vertical));
+        assert_eq!(separator_axis_at(&seps, 10.0, 31.0, 3.0), Some(SeparatorAxis::Horizontal));
+        // A few pixels away, or past the separator's extent: no resize shape,
+        // so the caller falls back to the arrow.
+        assert_eq!(separator_axis_at(&seps, 54.0, 10.0, 3.0), None);
+        assert_eq!(separator_axis_at(&seps, 50.0, 150.0, 3.0), None);
+        assert_eq!(separator_axis_at(&[], 50.0, 10.0, 3.0), None);
+    }
 
     #[test]
     fn close_dialog_text_lists_the_running_processes_as_before() {

@@ -133,7 +133,41 @@ fn tag_of(name: &str) -> Option<&'static str> {
     TAGS.iter().find(|t| **t == name).copied()
 }
 
+/// Longest text a marker line can hold: ```` ```/linkedin ````.
+const MAX_MARKER_CHARS: usize = 12;
+
+/// Cheap first look, with no allocation: false when the line cannot be a
+/// marker, because the text `plain_text` would return is longer than any
+/// marker or starts with a character none of them starts with. Most rows of a
+/// screen are rejected here, before a `String` is built for them.
+fn may_be_marker(line: &[Cell]) -> bool {
+    let mut first: Option<char> = None;
+    let mut len = 0usize;
+    let mut pending_blanks = 0usize;
+    for cell in line {
+        let blank = cell.is_blank() || (first.is_none() && BULLETS.contains(&cell.c));
+        if blank {
+            if first.is_some() {
+                pending_blanks += 1;
+            }
+            continue;
+        }
+        if first.is_none() {
+            first = Some(cell.c);
+        }
+        len += pending_blanks + 1;
+        pending_blanks = 0;
+        if len > MAX_MARKER_CHARS {
+            return false;
+        }
+    }
+    matches!(first, Some('`' | '/' | 's' | 'm' | 'l' | 'p'))
+}
+
 fn classify(line: &[Cell], dim_fg: [u8; 3]) -> Marker {
+    if !may_be_marker(line) {
+        return Marker::Ordinary;
+    }
     let text = plain_text(line);
     if text == "```" {
         return Marker::Fence;
@@ -245,6 +279,38 @@ mod tests {
     use super::RowPaint::{Body, Hidden, Normal};
     use super::*;
     use crate::terminal::{CellAttrs, DEFAULT_FG};
+
+    /// The first look only ever rejects lines `classify` would call
+    /// ordinary: every marker passes it, and so does whatever it cannot rule
+    /// out. Checked over markers, near misses and ordinary text.
+    #[test]
+    fn the_quick_reject_never_drops_a_marker() {
+        let dim_fg = dim(DEFAULT_FG);
+        let mut texts: Vec<String> = Vec::new();
+        for tag in TAGS {
+            for t in [tag.to_string(), format!("/{tag}"), format!("```{tag}"), format!("```/{tag}")] {
+                texts.push(t.clone());
+                texts.push(format!("  {t}  "));
+                texts.push(format!("⏺ {t}"));
+                texts.push(format!("● ●{t}"));
+                texts.push(format!("{t}x"));
+                texts.push(format!("x{t}"));
+                texts.push(format!("{t} {t}"));
+            }
+        }
+        texts.extend(["```", "  ```  ", "⏺ ```", "", "   ", "hello world", "s", "/", "`", "a ⏺ slack"].map(String::from));
+        for text in &texts {
+            for fg in [dim_fg, DEFAULT_FG] {
+                let l = line(text, fg);
+                if !may_be_marker(&l) {
+                    assert!(classify(&l, dim_fg) == Marker::Ordinary, "{text:?} rejected but is a marker");
+                }
+            }
+        }
+        // And it does reject ordinary rows.
+        assert!(!may_be_marker(&line("   Compiling kova v2.2.0 (/Users/x/kova)", DEFAULT_FG)));
+        assert!(!may_be_marker(&line("hello", DEFAULT_FG)));
+    }
 
     fn line(text: &str, fg: [u8; 3]) -> Vec<Cell> {
         text.chars()
