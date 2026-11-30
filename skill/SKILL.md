@@ -238,6 +238,9 @@ Each pane carries `id`, `window`, `tab`, `cwd`, `title`, `focused`, `pid`, `chil
   never `send-keys` (typed text is not submitted the way a message is). It carries the name Claude
   Code derived from the directory even before any `/rename`, which `claude_session_name` does not.
   `null` for Codex, Pi, omp, tazu, and for a pane without Claude.
+- **A `null` `agent` does not prove a bare shell.** A pane with a meaningful `title` (not the directory name)
+  and `agent: null` may be a live or dormant session: read `dormant_session_id` (below) and the pane content
+  (`get-pane-content`) before deciding no session exists, and before asking or opening a second pane for it.
 - `dormant_session_id`: **after a Kova relaunch, a restored agent resumes only once its pane is
   on screen in the active tab** (or on `wake-pane`). Until then the pane is a bare shell with this
   field set, and `agent`, the session ids and `peer_name` are `null`: the session is not in
