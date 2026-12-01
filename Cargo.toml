@@ -87,3 +87,8 @@ sha2 = "0.10"
 toml = "0.8"
 toml_edit = "0.22"
 objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "UNUserNotificationCenter", "UNNotificationRequest", "UNNotificationContent", "UNNotification", "UNNotificationResponse", "UNNotificationSound", "UNNotificationTrigger", "UNNotificationSettings", "UNError"] }
+
+# vte 0.15.0 (latest) drops the characters that follow a UTF-8 char split
+# across two reads; vendor/vte carries the one-line fix (search "Kova patch").
+[patch.crates-io]
+vte = { path = "vendor/vte" }

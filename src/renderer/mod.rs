@@ -1390,7 +1390,7 @@ impl Renderer {
         keys_config: Option<&KeysConfig>,
         window_requested: bool,
     ) -> Option<frame_decision::FrameCause> {
-        let started = std::time::Instant::now();
+        let span = frame_stats::Span::start();
         let cause = self.render_panes_inner(
             layer, panes, separators, tab_titles, filter, tab_bar_left_inset, hidden_left,
             hidden_right, focused_column, total_columns, active_tab, total_tabs, active_tab_name,
@@ -1398,7 +1398,7 @@ impl Renderer {
             show_mem_report, recent_projects, send_to_window, search_palette, pane_switcher,
             help_hint_remaining, keys_config, window_requested,
         );
-        frame_stats::record_render(cause, started.elapsed().as_nanos() as u64);
+        frame_stats::record_render(cause, span);
         cause
     }
 

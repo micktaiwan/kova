@@ -2820,6 +2820,26 @@ mod tests {
     }
 
     #[test]
+    fn a_bare_shell_gets_back_a_terminal_without_mouse_reporting() {
+        // A program frozen by `kill -STOP` leaves mode 1003 on: every mouse
+        // move then reached the zsh prompt as `35;67;1M`.
+        let (pane, _fd) = super::Pane::capture(10, 2);
+        {
+            let mut t = pane.terminal.write();
+            t.mouse_mode = 1003;
+            t.sgr_mouse = true;
+            t.focus_reporting = true;
+            t.kitty_keyboard_flags.push(1);
+        }
+        pane.check_running(false);
+        assert_eq!(pane.terminal.read().mouse_mode, 1003, "no probe, no reset");
+        assert!(!pane.check_running(true).fg_running);
+        let t = pane.terminal.read();
+        assert_eq!(t.mouse_mode, 0);
+        assert!(!t.sgr_mouse && !t.focus_reporting && t.kitty_keyboard_flags.is_empty());
+    }
+
+    #[test]
     fn background_shells_are_work_without_making_the_agent_busy() {
         let (pane, _fd) = super::Pane::capture(10, 2);
         assert!(!pane.has_background_work());

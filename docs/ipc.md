@@ -747,6 +747,14 @@ counters, then zeroes them and starts a new window.
 - `pane_bytes` / `overlay_bytes`: vertex bytes written into GPU buffers for the
   panes and for the bars and overlays.
 
+- `spikes`: the last 32 ticks or renders that took a second or more, oldest
+  first, each `{ "kind": "tick"|"render", "cause", "at", "ms", "wall_ms",
+  "slept" }`. `at` is the local end time (`YYYY-MM-DD HH:MM:SS`), `ms` the
+  monotonic duration (it stops while the Mac sleeps), `wall_ms` the wall-clock
+  one, and `slept` is true when the wall clock ran more than a second past the
+  monotonic one: the Mac slept during the call, the main thread was not busy.
+  `cause` is the render's frame cause, `null` for a tick or a skipped render.
+
 Timings are `{ "count", "mean_us", "max_us", "total_ms" }`.
 
 Kova.app only: a library host answers `command not supported by this host`.

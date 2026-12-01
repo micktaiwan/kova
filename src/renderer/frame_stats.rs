@@ -7,9 +7,10 @@
 //! (`notes/render-perf-review-2026-11-28.md`) into numbers: they cost a few
 //! relaxed atomic adds per tick, nothing when nobody reads them.
 
+use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use super::frame_decision::FrameCause;
 
@@ -100,12 +101,106 @@ pub fn start() {
     since();
 }
 
-pub fn record_tick(ns: u64) {
+/// A measured call: the monotonic start (which stops while the Mac sleeps)
+/// and the wall-clock start (which does not). Comparing the two tells a
+/// main-thread stall from a sleep that fell inside the call.
+#[derive(Clone, Copy)]
+pub struct Span {
+    started: Instant,
+    wall: SystemTime,
+}
+
+impl Span {
+    pub fn start() -> Self {
+        Span { started: Instant::now(), wall: SystemTime::now() }
+    }
+
+    fn end(self) -> (u64, u64, SystemTime) {
+        let now = SystemTime::now();
+        let ns = self.started.elapsed().as_nanos() as u64;
+        let wall_ns = now.duration_since(self.wall).map(|d| d.as_nanos() as u64).unwrap_or(0);
+        (ns, wall_ns, now)
+    }
+}
+
+/// A call at or above this duration (monotonic or wall clock) is kept, with
+/// its time, in the `spikes` list.
+const SPIKE_NS: u64 = 1_000_000_000;
+/// How many spikes the list keeps, the oldest dropped first.
+const SPIKES_KEPT: usize = 32;
+
+struct Spike {
+    kind: &'static str,
+    cause: Option<FrameCause>,
+    /// Wall-clock end of the call, seconds since the epoch.
+    at: SystemTime,
+    ns: u64,
+    wall_ns: u64,
+}
+
+static SPIKES: Mutex<VecDeque<Spike>> = Mutex::new(VecDeque::new());
+
+fn is_spike(ns: u64, wall_ns: u64) -> bool {
+    ns >= SPIKE_NS || wall_ns >= SPIKE_NS
+}
+
+fn push_spike(list: &mut VecDeque<Spike>, spike: Spike) {
+    if list.len() == SPIKES_KEPT {
+        list.pop_front();
+    }
+    list.push_back(spike);
+}
+
+fn note_spike(kind: &'static str, cause: Option<FrameCause>, ns: u64, wall_ns: u64, at: SystemTime) {
+    if is_spike(ns, wall_ns) {
+        let mut list = SPIKES.lock().unwrap();
+        push_spike(&mut list, Spike { kind, cause, at, ns, wall_ns });
+    }
+}
+
+/// Local time as `YYYY-MM-DD HH:MM:SS`.
+fn local_time(t: SystemTime) -> String {
+    let secs = t.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) as libc::time_t;
+    // SAFETY: localtime_r writes into the zeroed `tm` we own.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&secs, &mut tm) }.is_null() {
+        return secs.to_string();
+    }
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec
+    )
+}
+
+fn spike_json(s: &Spike) -> serde_json::Value {
+    let ms = |ns: u64| (ns as f64 / 1e6).round();
+    serde_json::json!({
+        "kind": s.kind,
+        "cause": s.cause.map(|c| c.name()),
+        "at": local_time(s.at),
+        "ms": ms(s.ns),
+        "wall_ms": ms(s.wall_ns),
+        // The wall clock ran well past the monotonic one: the Mac slept
+        // during the call, it was not the main thread working.
+        "slept": s.wall_ns > s.ns.saturating_add(SPIKE_NS),
+    })
+}
+
+pub fn record_tick(span: Span) {
+    let (ns, wall_ns, at) = span.end();
     STATS.tick.record(ns);
+    note_spike("tick", None, ns, wall_ns, at);
 }
 
 /// One `render_panes` call: `cause` is why it drew, `None` when it skipped.
-pub fn record_render(cause: Option<FrameCause>, ns: u64) {
+pub fn record_render(cause: Option<FrameCause>, span: Span) {
+    let (ns, wall_ns, at) = span.end();
+    note_spike("render", cause, ns, wall_ns, at);
     match cause {
         Some(c) => {
             STATS.render_drawn.record(ns);
@@ -162,6 +257,7 @@ pub fn snapshot(reset: bool) -> serde_json::Value {
         "panes_reused": STATS.panes_reused.load(Relaxed),
         "pane_bytes": STATS.pane_bytes.load(Relaxed),
         "overlay_bytes": STATS.overlay_bytes.load(Relaxed),
+        "spikes": SPIKES.lock().unwrap().iter().map(spike_json).collect::<Vec<_>>(),
     });
     if reset {
         STATS.tick.reset();
@@ -181,6 +277,7 @@ pub fn snapshot(reset: bool) -> serde_json::Value {
         for c in &STATS.causes {
             c.store(0, Relaxed);
         }
+        SPIKES.lock().unwrap().clear();
         *SINCE.lock().unwrap() = Some(Instant::now());
     }
     v
@@ -199,6 +296,34 @@ mod tests {
         assert_eq!(j["count"], 2);
         assert_eq!(j["mean_us"], 2.0);
         assert_eq!(j["max_us"], 3.0);
+    }
+
+    #[test]
+    fn a_call_of_a_second_or_more_on_either_clock_is_a_spike() {
+        assert!(!is_spike(999_999_999, 999_999_999));
+        assert!(is_spike(SPIKE_NS, 0));
+        assert!(is_spike(5_000_000, 90 * SPIKE_NS));
+    }
+
+    #[test]
+    fn the_spike_list_keeps_the_most_recent() {
+        let mut list = VecDeque::new();
+        for i in 0..(SPIKES_KEPT as u64 + 3) {
+            push_spike(&mut list, Spike { kind: "tick", cause: None, at: UNIX_EPOCH, ns: i, wall_ns: i });
+        }
+        assert_eq!(list.len(), SPIKES_KEPT);
+        assert_eq!(list.front().unwrap().ns, 3);
+    }
+
+    #[test]
+    fn a_spike_whose_wall_clock_outran_the_monotonic_one_is_a_sleep() {
+        let at = UNIX_EPOCH;
+        let slept = Spike { kind: "tick", cause: None, at, ns: 2_000_000, wall_ns: 90 * SPIKE_NS };
+        let stalled = Spike { kind: "render", cause: Some(FrameCause::Blink), at, ns: 3 * SPIKE_NS, wall_ns: 3 * SPIKE_NS };
+        assert_eq!(spike_json(&slept)["slept"], true);
+        assert_eq!(spike_json(&stalled)["slept"], false);
+        assert_eq!(spike_json(&stalled)["cause"], "blink");
+        assert_eq!(spike_json(&stalled)["ms"], 3000.0);
     }
 
     #[test]

@@ -587,6 +587,25 @@ impl TerminalState {
         self.kitty_keyboard_flags.last().copied().unwrap_or(0)
     }
 
+    /// Turn off the input encodings a full-screen program asks for (mouse
+    /// reporting, SGR mouse, focus reports, kitty keyboard). Called once the
+    /// shell owns the terminal again: a program stopped by `kill -STOP` or
+    /// killed with SIGKILL never sends its own reset, and the shell would then
+    /// receive every mouse move as `35;67;1M` text at its prompt. A program
+    /// brought back with `fg` re-sends these modes itself. Returns whether
+    /// anything was on.
+    pub fn reset_program_input_modes(&mut self) -> bool {
+        let was_on = self.mouse_mode != 0
+            || self.sgr_mouse
+            || self.focus_reporting
+            || !self.kitty_keyboard_flags.is_empty();
+        self.mouse_mode = 0;
+        self.sgr_mouse = false;
+        self.focus_reporting = false;
+        self.kitty_keyboard_flags.clear();
+        was_on
+    }
+
     /// True if a command completed here and the user hasn't looked at the pane
     /// since. This — not `command_completed` — drives every completion dot.
     pub fn unread_completion(&self) -> bool {

@@ -1239,6 +1239,59 @@ mod tests {
 
     /// Feed more bytes into an existing terminal (all parser state that matters
     /// across chunks lives on `TerminalState`, so a fresh handler is fine).
+    /// Replay a PTY capture and dump the screen every `KOVA_REPLAY_STEP` bytes
+    /// (debug aid: `KOVA_REPLAY=<file> cargo test --lib replay_capture -- --ignored`).
+    #[test]
+    #[ignore]
+    fn replay_capture() {
+        let path = std::env::var("KOVA_REPLAY").unwrap();
+        let start: usize = std::env::var("KOVA_REPLAY_START").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let step: usize = std::env::var("KOVA_REPLAY_STEP").ok().and_then(|v| v.parse().ok()).unwrap_or(4096);
+        let cols: u16 = std::env::var("KOVA_REPLAY_COLS").ok().and_then(|v| v.parse().ok()).unwrap_or(90);
+        let rows: u16 = std::env::var("KOVA_REPLAY_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(83);
+        let out = std::env::var("KOVA_REPLAY_OUT").unwrap();
+        let data = std::fs::read(path).unwrap();
+        let init_cols: u16 = std::env::var("KOVA_REPLAY_INIT_COLS").ok().and_then(|v| v.parse().ok()).unwrap_or(cols);
+        let resize_at: Option<(usize, u16, u16)> = std::env::var("KOVA_REPLAY_RESIZE_AT").ok().and_then(|v| v.parse().ok()).map(|at| (at, cols, rows));
+        let term = Arc::new(RwLock::new(TerminalState::new(init_cols, rows, 100, DEFAULT_FG, DEFAULT_BG)));
+        let devnull = std::fs::OpenOptions::new().write(true).open("/dev/null").unwrap();
+        let writer: Arc<OwnedFd> = Arc::new(devnull.into());
+        let mut parser = vte::Parser::new();
+        let mut handler = VteHandler::new(term.clone(), writer);
+        let mut dump = String::new();
+        let mut pos = start;
+        while pos < data.len() {
+            let end = (pos + step).min(data.len());
+            parser.advance(&mut handler, &data[pos..end]);
+            handler.apply_ops();
+            if let Some((at, c, r)) = resize_at {
+                if pos < at && end >= at {
+                    term.write().resize(c, r);
+                }
+            }
+            pos = end;
+            dump.push_str(&format!("@@ {}\n", pos));
+            let t = term.read();
+            for line in t.visible_lines() {
+                let l: String = line.iter().filter(|c| c.c != '\0').map(|c| c.c).collect();
+                dump.push_str(l.trim_end());
+                dump.push('\n');
+            }
+        }
+        std::fs::write(out, dump).unwrap();
+    }
+
+    #[test]
+    fn a_utf8_char_split_across_two_reads_prints_once() {
+        let line = |t: &Arc<RwLock<TerminalState>>| -> String {
+            t.read().visible_lines()[0].iter().filter(|c| c.c != '\0').map(|c| c.c).collect::<String>().trim_end().to_string()
+        };
+        let whole = drive(20, 2, &[b"21s \xc2\xb7 \xe2\x86\x93x"]);
+        let split = drive(20, 2, &[b"21s \xc2", b"\xb7 \xe2\x86\x93x"]);
+        assert_eq!(line(&whole), "21s \u{b7} \u{2193}x");
+        assert_eq!(line(&split), line(&whole));
+    }
+
     fn feed(term: &Arc<RwLock<TerminalState>>, bytes: &[u8]) {
         let devnull = std::fs::OpenOptions::new()
             .write(true)

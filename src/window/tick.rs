@@ -158,9 +158,9 @@ impl KovaView {
     /// pane reaping, rendering, focus reporting, and window title updates.
     /// Returns `false` if the window has no tabs left and should be closed.
     pub fn tick(&self) -> bool {
-        let started = std::time::Instant::now();
+        let span = crate::renderer::frame_stats::Span::start();
         let alive = self.tick_inner();
-        crate::renderer::frame_stats::record_tick(started.elapsed().as_nanos() as u64);
+        crate::renderer::frame_stats::record_tick(span);
         alive
     }
 

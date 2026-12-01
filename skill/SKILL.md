@@ -97,7 +97,7 @@ printf '%s\n' '{"cmd":"list-panes"}' | nc -U "$KOVA_SOCKET"
 | Subjects (the boxes of `Cmd+P`) | `{"cmd":"list-subjects"}`, `{"cmd":"set-pane-subject","pane_id":42,"subject":"auth"}` (`null` takes it out), `rename-subject`, `delete-subject`, `set-subject-color` (`"color"` 0..5) (all by `tab_id` + `name`) |
 | Reload the config | `{"cmd":"reload-config"}` |
 | Read or set the automatic pause of idle agents | `{"cmd":"auto-pause"}` reads; `{"cmd":"auto-pause","enabled":true,"hours":2}` sets either or both and saves them to `config.toml` → `{"enabled":true,"hours":2.0}` |
-| Read the frame counters (display performance) | `{"cmd":"frame-stats"}`; `{"cmd":"frame-stats","reset":true}` reads then zeroes them → tick and frame timings, frames presented / skipped / dropped, `causes` (why each frame was drawn), `panes_rebuilt`, `panes_reused`, `pane_bytes`, `overlay_bytes` |
+| Read the frame counters (display performance) | `{"cmd":"frame-stats"}`; `{"cmd":"frame-stats","reset":true}` reads then zeroes them → tick and frame timings, frames presented / skipped / dropped, `causes` (why each frame was drawn), `panes_rebuilt`, `panes_reused`, `pane_bytes`, `overlay_bytes`, `spikes` (last 32 ticks or renders of 1 s or more, with local time and `slept` when the Mac slept during the call) |
 | Hook signals | `set-pane-status`, `mark-completed`, `mark-started`, `bell` |
 
 - **Prefer the typed commands**, which address a pane by id. `dispatch-action` is the skeleton key
@@ -475,6 +475,7 @@ kova ui update <view_id> --view view.json     # replace the whole view
 kova ui close <view_id>
 ```
 A view whose document has `"close_when_empty": true` closes itself when its last card is removed (by `kova ui card … --remove` or a `kova ui update` with no cards; the reply carries `"closed": true`, no `closed` event follows). Without it an empty view stays on "Nothing to decide": right for a board that lives across passes, wrong for a one-shot list of drafts.
+There is no `kova ui list`: to find the views already open, read the `list-panes` socket command and keep the panes with `"kind": "ui"` (`docs/pane-ui-spec.md` § 3.2).
 `kova ui close` answers "no such view" when the user already closed it: harmless, the view is gone, do not retry. A grant attached to a card dies with its card or view, so launch the send the click authorizes before removing or closing anything.
 
 

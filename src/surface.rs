@@ -657,6 +657,7 @@ impl Surface {
                 // Back to a bare shell prompt: whatever was waiting is gone.
                 self.clear_awaiting();
                 self.retract_live_program_status();
+                self.release_program_input_modes();
             }
         }
         RunningState { exited: false, command_running, fg_running }
@@ -667,6 +668,20 @@ impl Surface {
     /// `idle`, and the pane would stay counted as busy forever. `done` and
     /// `error` survive on purpose, they are the result the eye has not looked
     /// at yet.
+    /// The shell owns the terminal again: drop the mouse, focus and keyboard
+    /// modes the departed program left on (`TerminalState::reset_program_input_modes`).
+    fn release_program_input_modes(&self) {
+        let left_on = |t: &crate::terminal::TerminalState| {
+            t.mouse_mode != 0 || t.sgr_mouse || t.focus_reporting || !t.kitty_keyboard_flags.is_empty()
+        };
+        if !left_on(&self.terminal.read()) {
+            return;
+        }
+        if self.terminal.write().reset_program_input_modes() {
+            log::info!("Pane {}: shell back in the foreground, input modes left on by the program reset", self.id);
+        }
+    }
+
     fn retract_live_program_status(&self) {
         let is_live = |term: &crate::terminal::TerminalState| {
             term.program_status.as_ref().is_some_and(|s| {
