@@ -568,6 +568,37 @@ fn strip_session_flags(cmd: &str) -> Vec<String> {
     strip_session_flags_of(cmd, is_claude_invocation(cmd))
 }
 
+/// Whether Claude Code wrote a transcript for `session_id`, under
+/// `<config dir>/projects/<slug>/<id>.jsonl` (`~/.claude` when `config_dir` is
+/// `None`).
+///
+/// Claude Code registers a session as soon as it starts but writes nothing to
+/// disk before the first message: a `claude` opened and left empty has an id
+/// that `claude --resume` answers with "No conversation found". Every slug is
+/// looked at, not only the one of the pane's cwd, so a session whose cwd moved
+/// is not taken for empty.
+pub fn has_transcript(home: &std::path::Path, session_id: &str, config_dir: Option<&str>) -> bool {
+    let base = config_dir.map(PathBuf::from).unwrap_or_else(|| home.join(".claude"));
+    let file = format!("{}.jsonl", session_id);
+    let Ok(slugs) = std::fs::read_dir(base.join("projects")) else {
+        return false;
+    };
+    slugs.flatten().any(|slug| slug.path().join(&file).is_file())
+}
+
+/// The `claude …` line of `last_command` without its session flags, for a pane
+/// whose conversation cannot be resumed: it comes back with a fresh `claude`
+/// rather than a `--resume` that is bound to fail. `None` when the command is
+/// not a plain call to Claude Code.
+pub fn fresh_command(last_command: &str) -> Option<String> {
+    let cmd = last_command.trim();
+    if !is_claude_invocation(cmd) {
+        return None;
+    }
+    let words = strip_session_flags(cmd);
+    (!words.is_empty()).then(|| words.join(" "))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

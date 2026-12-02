@@ -49,8 +49,16 @@ printf '%s\n' '{"cmd":"list-panes"}' | nc -U "$KOVA_SOCKET"
   runs the command against it:
   `S=$(for s in /tmp/kova-*.sock; do p=${s#/tmp/kova-}; kill -0 "${p%.sock}" 2>/dev/null && echo "$s"; done | head -1)`.
   An empty `$S` means no Kova is running (say so; do not pipe an empty variable into `nc`).
-  To query every live Kova (a search across all of them), filter the same way inside the loop, so
-  a dead socket never reaches the parser and the loop's exit status is that of the last live one:
+- **To find the panes that show X, one call — not a hand-written loop**:
+  `python3 ~/projects/perso/kova/scripts/find-panes.py '<regex>'` matches the title, cwd,
+  conversation name and subject of every live Kova's panes and prints
+  `socket | pane | tab | agent | name | title | cwd` (`--json` for the raw pane objects). It
+  resolves the live sockets itself and exits 0 even with no match: a search that finds nothing is
+  an answer, not a failure.
+  **That is where a hand-rolled loop turns the call red**: a `for` loop's status is its **last
+  iteration's**, so one stale socket sorted last — or a reader that exits 1 on an empty reply — fails
+  the whole call while the right pane is already printed above it. If you must inline one, keep the
+  sockets live with `kill -0` and the reader exit-0 on empty input:
   `for s in /tmp/kova-*.sock; do p=${s#/tmp/kova-}; kill -0 "${p%.sock}" 2>/dev/null || continue; printf '%s\n' '{"cmd":"list-panes"}' | nc -U "$s" | jq -c '.data[]'; done`.
 - Every answer is `{"ok":true}` (with a `data` payload for the commands that return something) or
   `{"ok":false,"error":"…"}`. Pipe it into `jq`.
@@ -97,7 +105,7 @@ printf '%s\n' '{"cmd":"list-panes"}' | nc -U "$KOVA_SOCKET"
 | Subjects (the boxes of `Cmd+P`) | `{"cmd":"list-subjects"}`, `{"cmd":"set-pane-subject","pane_id":42,"subject":"auth"}` (`null` takes it out), `rename-subject`, `delete-subject`, `set-subject-color` (`"color"` 0..5) (all by `tab_id` + `name`) |
 | Reload the config | `{"cmd":"reload-config"}` |
 | Read or set the automatic pause of idle agents | `{"cmd":"auto-pause"}` reads; `{"cmd":"auto-pause","enabled":true,"hours":2}` sets either or both and saves them to `config.toml` → `{"enabled":true,"hours":2.0}` |
-| Read the frame counters (display performance) | `{"cmd":"frame-stats"}`; `{"cmd":"frame-stats","reset":true}` reads then zeroes them → tick and frame timings, frames presented / skipped / dropped, `causes` (why each frame was drawn), `panes_rebuilt`, `panes_reused`, `pane_bytes`, `overlay_bytes`, `spikes` (last 32 ticks or renders of 1 s or more, with local time and `slept` when the Mac slept during the call) |
+| Read the frame counters (display performance) | `{"cmd":"frame-stats"}`; `{"cmd":"frame-stats","reset":true}` reads then zeroes them → tick and frame timings, frames presented / skipped / dropped, `causes` (why each frame was drawn), `panes_rebuilt`, `panes_reused`, `pane_bytes`, `overlay_bytes`, `spikes` (last 32 ticks or renders of 1 s or more, with local time, `slept` when the Mac slept during the call, and for a tick the slow `phases` that took the time) |
 | Hook signals | `set-pane-status`, `mark-completed`, `mark-started`, `bell` |
 
 - **Prefer the typed commands**, which address a pane by id. `dispatch-action` is the skeleton key
@@ -332,6 +340,10 @@ written (user prompts, assistant text), skips task notifications, cross-session 
 compaction summaries and skill bodies (they repeat the same words in every session), skips the
 calling session, and prints per pane the user hits plus the last assistant hits. `--json` for
 the raw list, `--all` for every assistant hit.
+
+**"Which pane is at X"** = `find-panes.py '<regex>'` (above), which answers with the pane id and its
+conversation; then step 1 of the recipe above reads that conversation. Do not start from a loop over
+`/tmp/kova-*.sock` typed by hand.
 
 `get-pane-content` stays the right answer for an ordinary shell pane (a running command, an output
 to reread) and for the last screen of a Claude pane when what you want is precisely what is shown

@@ -159,18 +159,21 @@ impl KovaView {
     /// Returns `false` if the window has no tabs left and should be closed.
     pub fn tick(&self) -> bool {
         let span = crate::renderer::frame_stats::Span::start();
+        crate::renderer::frame_stats::phase_begin();
         let alive = self.tick_inner();
         crate::renderer::frame_stats::record_tick(span);
         alive
     }
 
     fn tick_inner(&self) -> bool {
+        use crate::renderer::frame_stats::phase;
         let ivars = self.ivars();
         if ivars.closing.get() {
             return false;
         }
 
         self.sample_focused_pane();
+        phase("sample_focused_pane");
 
         let renderer = match ivars.renderer.get() {
             Some(r) => r.clone(),
@@ -184,17 +187,23 @@ impl KovaView {
         // Resize asked by a live resize or a separator drag, once per frame.
         // First, so the commands injected below start at the pane's real size.
         self.flush_pending_resize();
+        phase("flush_pending_resize");
 
         // Docked native views follow their panes (splits, resize, tab switch).
         self.sync_docks();
+        phase("sync_docks");
 
         self.ask_about_duplicate_session();
+        phase("duplicate_session");
 
         self.inject_pending_commands();
+        phase("inject_commands");
 
         self.restore_deferred_tabs();
+        phase("restore_deferred_tabs");
 
         self.extend_drag_selection();
+        phase("drag_selection");
 
         // The band a filter jump left on its line is cleared once it has run
         // its course. A pane without one pays a read lock and nothing else.
@@ -209,14 +218,19 @@ impl KovaView {
                 });
             }
         }
+        phase("highlight_lines");
 
         // --- Deferred winsize restores, debounced robust repaint after a
         // resize burst settles, post-restore hole check ---
         self.tick_resize_repairs();
+        phase("resize_repairs");
 
         self.poll_git_branches();
+        phase("git_branches");
 
-        if !self.reap_exited_panes() {
+        let reaped = self.reap_exited_panes();
+        phase("reap_panes");
+        if !reaped {
             return false;
         }
 
@@ -246,12 +260,16 @@ impl KovaView {
             Some(f) => f,
             None => return false,
         };
+        phase("collect_panes");
 
         self.report_app_focus(focus_reporting, pty_ptr);
+        phase("app_focus");
 
         self.sync_window_title(&pane_data);
+        phase("window_title");
 
         self.wake_shown_panes(active_idx, &pane_data, screen_width);
+        phase("wake_panes");
 
         // Collect split separators from active tab
         let separators = {
@@ -278,7 +296,9 @@ impl KovaView {
         // Build filter render data if active. Re-run the search first if the
         // pane's content changed: the matches hold absolute line indices that
         // shift as output trims the scrollback or a resize reflows it.
+        phase("separators");
         self.refresh_filter_matches();
+        phase("filter");
         let filter_guard = ivars.filter.borrow();
         let filter_data = filter_guard.as_ref().map(|f| f.render_data());
 
@@ -299,6 +319,7 @@ impl KovaView {
             inset
         };
         // Output or a scroll may have slid other text under a still pointer.
+        phase("left_inset");
         self.refresh_stale_url_hover();
         let (hover_segments, hover_text, hover_pane_id) = {
             let h = ivars.hovered_url.borrow();
@@ -308,7 +329,9 @@ impl KovaView {
                 h.as_ref().map(|(pid, _, _)| *pid),
             )
         };
+        phase("url_hover");
         let mut r = renderer.write();
+        phase("renderer_lock");
         r.hovered_url = hover_segments;
         r.hovered_url_text = hover_text;
         r.hovered_url_pane_id = hover_pane_id;
@@ -542,7 +565,9 @@ impl KovaView {
         }
 
         r.subject_strip = subject_strip;
+        phase("overlay_data");
         let drawn = r.render_panes(&layer, &pane_data, &separators, &tab_titles, filter_data.as_ref(), left_inset, hidden_left, hidden_right, focused_column, total_columns, active_tab, total_tabs, &active_tab_name, working_agents, unread_panes, sleeping_panes, minimized_counts, show_help, show_mem_report, rp_data.as_ref(), stw_data.as_ref(), sp_data.as_ref(), ps_data.as_ref(), help_hint_remaining, keys_config, self.frame_requested());
+        phase("render");
         if drawn.is_some() {
             self.clear_frame_request();
         }

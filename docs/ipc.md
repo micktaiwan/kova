@@ -754,6 +754,10 @@ counters, then zeroes them and starts a new window.
   one, and `slept` is true when the wall clock ran more than a second past the
   monotonic one: the Mac slept during the call, the main thread was not busy.
   `cause` is the render's frame cause, `null` for a tick or a skipped render.
+  `phases` (ticks only) names the steps of the tick that took 50 ms or more,
+  slowest first, at most five, as `{ "step", "ms" }`: `sync_docks`,
+  `git_branches`, `reap_panes`, `collect_panes`, `renderer_lock`, `render`…
+  (the names are the `phase(...)` marks in `src/window/tick.rs`).
 
 Timings are `{ "count", "mean_us", "max_us", "total_ms" }`.
 

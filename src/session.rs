@@ -742,7 +742,34 @@ pub(crate) fn is_plain_command(line: &str) -> bool {
 /// command pre-typed and nothing else — Kova does not replay a command the user
 /// may not have meant to run again (a `rm`, a deploy).
 pub fn reopen_line(sp: &SavedPane) -> (Option<String>, bool) {
-    (restore_command(sp), runs_on_launch(sp))
+    let mut sp = sp.clone();
+    forget_unwritten_claude_session(&mut sp, &PathBuf::from(std::env::var_os("HOME").unwrap_or_default()));
+    (restore_command(&sp), runs_on_launch(&sp))
+}
+
+/// Drop a Claude conversation that has no transcript on disk.
+///
+/// The pane records the id of the `claude` running in it as soon as Claude Code
+/// registers, before the first message is typed; a session left empty never
+/// gets a transcript, and resuming it fails with "No conversation found" —
+/// at launch Kova even presses Enter on that line. Such a pane comes back with
+/// a fresh `claude` instead (its last command without the session flags),
+/// pre-typed, waiting for Enter like any non-resume line.
+fn forget_unwritten_claude_session(pane: &mut SavedPane, home: &Path) {
+    let Some(session) = saved_agent_session(pane) else { return };
+    if session.agent != crate::agent_session::Agent::Claude {
+        return;
+    }
+    if crate::claude_session::has_transcript(home, &session.id, session.config_dir.as_deref()) {
+        return;
+    }
+    log::info!("Restore: claude {} has no transcript, starting a fresh claude instead", session.id);
+    pane.agent_session = None;
+    pane.claude_session = None;
+    pane.paused = None;
+    if pane.last_command.as_deref().is_some_and(|cmd| cmd.contains(session.id.as_str())) {
+        pane.last_command = pane.last_command.as_deref().and_then(crate::claude_session::fresh_command);
+    }
 }
 
 /// Leave a restored pane's conversation asleep where it should be: a pane the
@@ -1192,6 +1219,9 @@ pub fn restore_session(session: Session, config: &Config) -> Option<Vec<Restored
     let mut session = session;
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
     recover_agent_sessions_by_title(&mut session, &home);
+    for pane in panes_mut(&mut session) {
+        forget_unwritten_claude_session(pane, &home);
+    }
 
     for ws in &session.windows {
         if let Some((tabs, active_tab, deferred_tabs)) = restore_window_tabs(ws, config) {
@@ -1452,6 +1482,42 @@ mod tests {
         let panes = panes_of(&session);
         assert!(panes.iter().all(|p| p.agent_session.is_none()), "two panes, one transcript");
         assert!(panes.iter().all(|p| restore_command(p).as_deref() == Some("omp")));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_claude_session_never_written_to_disk_comes_back_as_a_fresh_claude() {
+        let home = std::env::temp_dir().join(format!("kova-unwritten-{}", std::process::id()));
+        let slug = home.join(".claude/projects/-a");
+        std::fs::create_dir_all(&slug).unwrap();
+        std::fs::write(slug.join("written-id.jsonl"), "{}\n").unwrap();
+        let claude = |id: &str| {
+            let mut sp = pane("/a");
+            sp.last_command = Some(format!("claude --model opus --resume {}", id));
+            sp.agent_session = Some(SavedAgentSession {
+                agent: crate::agent_session::Agent::Claude,
+                id: id.into(),
+                config_dir: None,
+            });
+            sp
+        };
+
+        let mut empty = claude("empty-id");
+        forget_unwritten_claude_session(&mut empty, &home);
+        assert!(empty.agent_session.is_none());
+        assert_eq!(restore_command(&empty).as_deref(), Some("claude --model opus"));
+        assert!(!runs_on_launch(&empty), "a fresh claude waits for Enter");
+
+        let mut written = claude("written-id");
+        forget_unwritten_claude_session(&mut written, &home);
+        assert_eq!(restore_command(&written).as_deref(), Some("claude --model opus --resume written-id"));
+        assert!(runs_on_launch(&written));
+
+        // Another agent's conversation is not looked up under ~/.claude.
+        let mut codex = pane("/a");
+        codex.agent_session = Some(SavedAgentSession { agent: crate::agent_session::Agent::Codex, id: "c".into(), config_dir: None });
+        forget_unwritten_claude_session(&mut codex, &home);
+        assert!(codex.agent_session.is_some());
         let _ = std::fs::remove_dir_all(&home);
     }
 

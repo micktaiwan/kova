@@ -7,6 +7,7 @@
 //! (`notes/render-perf-review-2026-11-28.md`) into numbers: they cost a few
 //! relaxed atomic adds per tick, nothing when nobody reads them.
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -136,6 +137,8 @@ struct Spike {
     at: SystemTime,
     ns: u64,
     wall_ns: u64,
+    /// For a tick, its steps that took a noticeable share, slowest first.
+    phases: Vec<(&'static str, u64)>,
 }
 
 static SPIKES: Mutex<VecDeque<Spike>> = Mutex::new(VecDeque::new());
@@ -151,11 +154,72 @@ fn push_spike(list: &mut VecDeque<Spike>, spike: Spike) {
     list.push_back(spike);
 }
 
-fn note_spike(kind: &'static str, cause: Option<FrameCause>, ns: u64, wall_ns: u64, at: SystemTime) {
+fn note_spike(
+    kind: &'static str,
+    cause: Option<FrameCause>,
+    ns: u64,
+    wall_ns: u64,
+    at: SystemTime,
+    phases: impl FnOnce() -> Vec<(&'static str, u64)>,
+) {
     if is_spike(ns, wall_ns) {
+        let phases = phases();
         let mut list = SPIKES.lock().unwrap();
-        push_spike(&mut list, Spike { kind, cause, at, ns, wall_ns });
+        push_spike(&mut list, Spike { kind, cause, at, ns, wall_ns, phases });
     }
+}
+
+/// The steps of the tick running on this thread: each `phase` call closes
+/// the step that ran since the previous mark and names it.
+struct PhaseClock {
+    last: Instant,
+    steps: Vec<(&'static str, u64)>,
+}
+
+thread_local! {
+    static PHASES: RefCell<PhaseClock> =
+        RefCell::new(PhaseClock { last: Instant::now(), steps: Vec::with_capacity(32) });
+}
+
+/// Start timing the steps of a tick.
+pub fn phase_begin() {
+    PHASES.with(|p| {
+        let mut p = p.borrow_mut();
+        p.last = Instant::now();
+        p.steps.clear();
+    });
+}
+
+/// Close the step that ran since the last mark, under `name`. Costs one
+/// `Instant::now` and a push into a reused vector.
+pub fn phase(name: &'static str) {
+    PHASES.with(|p| {
+        let mut p = p.borrow_mut();
+        let now = Instant::now();
+        let ns = now.duration_since(p.last).as_nanos() as u64;
+        p.last = now;
+        p.steps.push((name, ns));
+    });
+}
+
+/// A step at or above this share of a spike is named in it.
+const PHASE_NS: u64 = 50_000_000;
+const PHASES_KEPT: usize = 5;
+
+/// The steps worth naming in a spike: each one of 50 ms or more, slowest
+/// first, at most five. A step that ran several times is summed.
+fn slow_phases(steps: &[(&'static str, u64)]) -> Vec<(&'static str, u64)> {
+    let mut summed: Vec<(&'static str, u64)> = Vec::new();
+    for &(name, ns) in steps {
+        match summed.iter_mut().find(|(n, _)| *n == name) {
+            Some(slot) => slot.1 += ns,
+            None => summed.push((name, ns)),
+        }
+    }
+    summed.retain(|&(_, ns)| ns >= PHASE_NS);
+    summed.sort_by(|a, b| b.1.cmp(&a.1));
+    summed.truncate(PHASES_KEPT);
+    summed
 }
 
 /// Local time as `YYYY-MM-DD HH:MM:SS`.
@@ -188,19 +252,25 @@ fn spike_json(s: &Spike) -> serde_json::Value {
         // The wall clock ran well past the monotonic one: the Mac slept
         // during the call, it was not the main thread working.
         "slept": s.wall_ns > s.ns.saturating_add(SPIKE_NS),
+        "phases": s.phases.iter().map(|&(name, ns)| serde_json::json!({ "step": name, "ms": ms(ns) })).collect::<Vec<_>>(),
     })
 }
 
 pub fn record_tick(span: Span) {
     let (ns, wall_ns, at) = span.end();
     STATS.tick.record(ns);
-    note_spike("tick", None, ns, wall_ns, at);
+    note_spike("tick", None, ns, wall_ns, at, || {
+        // What ran after the last mark (an early return, the frame request
+        // cleanup) is the tail.
+        phase("tail");
+        PHASES.with(|p| slow_phases(&p.borrow().steps))
+    });
 }
 
 /// One `render_panes` call: `cause` is why it drew, `None` when it skipped.
 pub fn record_render(cause: Option<FrameCause>, span: Span) {
     let (ns, wall_ns, at) = span.end();
-    note_spike("render", cause, ns, wall_ns, at);
+    note_spike("render", cause, ns, wall_ns, at, Vec::new);
     match cause {
         Some(c) => {
             STATS.render_drawn.record(ns);
@@ -309,7 +379,7 @@ mod tests {
     fn the_spike_list_keeps_the_most_recent() {
         let mut list = VecDeque::new();
         for i in 0..(SPIKES_KEPT as u64 + 3) {
-            push_spike(&mut list, Spike { kind: "tick", cause: None, at: UNIX_EPOCH, ns: i, wall_ns: i });
+            push_spike(&mut list, Spike { kind: "tick", cause: None, at: UNIX_EPOCH, ns: i, wall_ns: i, phases: Vec::new() });
         }
         assert_eq!(list.len(), SPIKES_KEPT);
         assert_eq!(list.front().unwrap().ns, 3);
@@ -318,12 +388,41 @@ mod tests {
     #[test]
     fn a_spike_whose_wall_clock_outran_the_monotonic_one_is_a_sleep() {
         let at = UNIX_EPOCH;
-        let slept = Spike { kind: "tick", cause: None, at, ns: 2_000_000, wall_ns: 90 * SPIKE_NS };
-        let stalled = Spike { kind: "render", cause: Some(FrameCause::Blink), at, ns: 3 * SPIKE_NS, wall_ns: 3 * SPIKE_NS };
+        let slept = Spike { kind: "tick", cause: None, at, ns: 2_000_000, wall_ns: 90 * SPIKE_NS, phases: Vec::new() };
+        let stalled = Spike { kind: "render", cause: Some(FrameCause::Blink), at, ns: 3 * SPIKE_NS, wall_ns: 3 * SPIKE_NS, phases: vec![("git", 2 * SPIKE_NS)] };
         assert_eq!(spike_json(&slept)["slept"], true);
         assert_eq!(spike_json(&stalled)["slept"], false);
         assert_eq!(spike_json(&stalled)["cause"], "blink");
         assert_eq!(spike_json(&stalled)["ms"], 3000.0);
+        assert_eq!(spike_json(&stalled)["phases"][0]["step"], "git");
+        assert_eq!(spike_json(&stalled)["phases"][0]["ms"], 2000.0);
+    }
+
+    #[test]
+    fn a_spike_names_its_slow_steps_slowest_first_and_sums_repeats() {
+        let ms = |n: u64| n * 1_000_000;
+        let steps = [("git", ms(30)), ("render", ms(400)), ("reap", ms(1)), ("git", ms(30)), ("docks", ms(900))];
+        assert_eq!(slow_phases(&steps), vec![("docks", ms(900)), ("render", ms(400)), ("git", ms(60))]);
+    }
+
+    #[test]
+    fn a_spike_keeps_at_most_five_steps() {
+        let names = ["a", "b", "c", "d", "e", "f", "g"];
+        let steps: Vec<_> = names.iter().enumerate().map(|(i, n)| (*n, (i as u64 + 1) * PHASE_NS)).collect();
+        let kept = slow_phases(&steps);
+        assert_eq!(kept.len(), PHASES_KEPT);
+        assert_eq!(kept[0].0, "g");
+    }
+
+    #[test]
+    fn phases_are_timed_in_order_on_this_thread() {
+        phase_begin();
+        phase("first");
+        phase("second");
+        PHASES.with(|p| {
+            let names: Vec<_> = p.borrow().steps.iter().map(|(n, _)| *n).collect();
+            assert_eq!(names, vec!["first", "second"]);
+        });
     }
 
     #[test]
