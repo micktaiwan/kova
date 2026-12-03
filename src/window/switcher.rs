@@ -1850,7 +1850,10 @@ impl KovaView {
     /// that moved, wherever the rebuild landed it.
     fn pane_switcher_move_selected(&self, forward: bool, repeat: bool) {
         let Some(pane_id) = self.pane_switcher_selected_pane() else { return };
-        let (moved, edge) = {
+        // `filed`: the pane went under an empty subject box. The list is rebuilt
+        // only once `tabs` is released: rebuilding borrows it again, and doing
+        // it inside this block panicked ("RefCell already mutably borrowed").
+        let (moved, edge, filed) = {
             let mut tabs = self.ivars().tabs.borrow_mut();
             match tabs.iter_mut().find(|t| t.pane(pane_id).is_some()) {
                 Some(tab) => {
@@ -1858,19 +1861,17 @@ impl KovaView {
                     let subjects: Vec<Option<String>> = order.iter().map(|(_, s)| s.clone()).collect();
                     let p = order.iter().position(|(id, _)| *id == pane_id).unwrap_or(0);
                     match subject_move(&tab.subjects, &subjects, p, forward) {
-                        SubjectMove::Stay => (false, false),
-                        SubjectMove::Edge => (false, true),
-                        SubjectMove::Swap(q) => (tab.swap_pane_positions(pane_id, order[q].0), false),
+                        SubjectMove::Stay => (false, false, false),
+                        SubjectMove::Edge => (false, true, false),
+                        SubjectMove::Swap(q) => (tab.swap_pane_positions(pane_id, order[q].0), false, false),
                         // A held key stops under the empty boxes, as at the edge.
-                        SubjectMove::Enter { .. } if repeat => (false, false),
+                        SubjectMove::Enter { .. } if repeat => (false, false, false),
                         SubjectMove::Enter { name, subjects } => {
                             if let Some(list) = subjects {
                                 tab.subjects = list;
                             }
                             file_under_subject(tab, pane_id, &name);
-                            // Nothing moved on screen: only the list changes.
-                            self.pane_switcher_reselect_after(pane_id, false);
-                            return;
+                            (false, false, true)
                         }
                         SubjectMove::Steps(n) => {
                             let mut moved = false;
@@ -1880,13 +1881,18 @@ impl KovaView {
                                 }
                                 moved = true;
                             }
-                            (moved, false)
+                            (moved, false, false)
                         }
                     }
                 }
-                None => (false, false),
+                None => (false, false, false),
             }
         };
+        if filed {
+            // Nothing moved on screen: only the list changes.
+            self.pane_switcher_reselect_after(pane_id, false);
+            return;
+        }
         if edge && !repeat {
             match self.move_pane_to_neighbour_tab(pane_id, forward) {
                 Ok(Some(name)) => {
