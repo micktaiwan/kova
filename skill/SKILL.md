@@ -199,6 +199,12 @@ The answer is `{"ok": true, "data": [ … ]}`: `data` is a flat list of pane obj
 To find pane N:
 `printf '%s' '{"cmd":"list-panes"}' | nc -U "$KOVA_SOCKET" | python3 -c 'import json,sys; print(next(p for p in json.load(sys.stdin)["data"] if p["id"]==N))'`.
 
+Several fields come back as an explicit JSON `null`, never an omitted key: `agent`,
+`agent_session_id`, `claude_session_id`, `peer_name`, `subject` and `claude_config_dir` are
+`null` on a bare shell, and `title` can be `null` too. So `p.get('title', '')` still returns
+`None` and slicing it raises `TypeError: 'NoneType' object is not subscriptable`: write
+`(p.get('title') or '')`, the same form as for the other optional fields.
+
 Each pane carries `id`, `window`, `tab`, `cwd`, `title`, `focused`, `pid`, `child_processes`,
 `is_idle` (no child process: free for a new command), `minimized`, and:
 
