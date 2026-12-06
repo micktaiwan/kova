@@ -890,6 +890,20 @@ fn parse_ui(cmd: &str, v: &serde_json::Value) -> Result<IpcCommand, String> {
     Ok(IpcCommand::Ui(Box::new(UiRequest { peer_pid: 0, from, op })))
 }
 
+/// The hint is the point: a key the command does not take is refused either way, and a message
+/// that names the accepted fields spares the caller a trip to the docs. `pane_id` on
+/// `get-pane-content` (it takes `panes`) is the case that cost calls (2026-12-06).
+fn unknown_field_error(key: &str, cmd: &str, allowed: &[&str]) -> String {
+    if allowed.is_empty() {
+        format!("unknown field \"{key}\" for command \"{cmd}\" (accepts no field besides \"cmd\")")
+    } else {
+        format!(
+            "unknown field \"{key}\" for command \"{cmd}\" (accepts: {})",
+            allowed.join(", ")
+        )
+    }
+}
+
 pub(crate) fn parse_command(line: &str) -> Result<IpcCommand, String> {
     let v: serde_json::Value =
         serde_json::from_str(line).map_err(|e| format!("invalid JSON: {}", e))?;
@@ -907,7 +921,7 @@ pub(crate) fn parse_command(line: &str) -> Result<IpcCommand, String> {
         if let Some(obj) = v.as_object() {
             for key in obj.keys() {
                 if key != "cmd" && !allowed.contains(&key.as_str()) {
-                    return Err(format!("unknown field \"{}\" for command \"{}\"", key, cmd));
+                    return Err(unknown_field_error(key, cmd, allowed));
                 }
             }
         }
@@ -1835,7 +1849,7 @@ mod tests {
         ));
         assert_eq!(
             err(r#"{"cmd":"list-asks","id":"x"}"#),
-            "unknown field \"id\" for command \"list-asks\""
+            "unknown field \"id\" for command \"list-asks\" (accepts no field besides \"cmd\")"
         );
         let id = "0f8fad5b-d9cb-469f-a165-70867728950e";
         match parse_command(&format!(
@@ -1881,7 +1895,7 @@ mod tests {
             err(&format!(
                 r#"{{"cmd":"answer-ask","id":"{id}","action":"OK","pane_id":1}}"#
             )),
-            "unknown field \"pane_id\" for command \"answer-ask\""
+            "unknown field \"pane_id\" for command \"answer-ask\" (accepts: id, action, text)"
         );
     }
 
@@ -1967,22 +1981,22 @@ mod tests {
         // defaulted panes to "all". It must now fail loudly.
         assert_eq!(
             err(r#"{"cmd":"get-pane-content","pane_id":232}"#),
-            "unknown field \"pane_id\" for command \"get-pane-content\""
+            "unknown field \"pane_id\" for command \"get-pane-content\" (accepts: panes, mode, trim_trailing_blank_lines)"
         );
         // count-pane-content shares the same allowed set.
         assert_eq!(
             err(r#"{"cmd":"count-pane-content","pane_id":1}"#),
-            "unknown field \"pane_id\" for command \"count-pane-content\""
+            "unknown field \"pane_id\" for command \"count-pane-content\" (accepts: panes, mode, trim_trailing_blank_lines)"
         );
         // A typo on a normal command.
         assert_eq!(
             err(r#"{"cmd":"send-keys","pane_id":1,"text":"x","panes":"all"}"#),
-            "unknown field \"panes\" for command \"send-keys\""
+            "unknown field \"panes\" for command \"send-keys\" (accepts: pane_id, text)"
         );
         // A command that takes no fields at all.
         assert_eq!(
             err(r#"{"cmd":"list-panes","pane_id":1}"#),
-            "unknown field \"pane_id\" for command \"list-panes\""
+            "unknown field \"pane_id\" for command \"list-panes\" (accepts no field besides \"cmd\")"
         );
     }
 
@@ -2185,7 +2199,7 @@ mod tests {
         );
         assert_eq!(
             err(r#"{"cmd":"notify","message":"x","pane":1}"#),
-            "unknown field \"pane\" for command \"notify\""
+            "unknown field \"pane\" for command \"notify\" (accepts: pane_id, title, message, sound)"
         );
     }
 
@@ -2201,7 +2215,7 @@ mod tests {
         );
         assert_eq!(
             err(r#"{"cmd":"mark-completed","pane_id":7,"status":"done"}"#),
-            "unknown field \"status\" for command \"mark-completed\""
+            "unknown field \"status\" for command \"mark-completed\" (accepts: pane_id)"
         );
     }
 
@@ -2214,7 +2228,7 @@ mod tests {
         assert_eq!(err(r#"{"cmd":"bell"}"#), "missing \"pane_id\" field");
         assert_eq!(
             err(r#"{"cmd":"bell","pane_id":7,"status":"done"}"#),
-            "unknown field \"status\" for command \"bell\""
+            "unknown field \"status\" for command \"bell\" (accepts: pane_id)"
         );
     }
 
@@ -2370,7 +2384,7 @@ mod tests {
         );
         assert_eq!(
             err(r#"{"cmd":"delete-subject","tab_id":2,"name":"auth","pane_id":1}"#),
-            "unknown field \"pane_id\" for command \"delete-subject\""
+            "unknown field \"pane_id\" for command \"delete-subject\" (accepts: tab_id, name)"
         );
     }
 

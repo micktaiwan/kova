@@ -49,6 +49,10 @@ printf '%s\n' '{"cmd":"list-panes"}' | nc -U "$KOVA_SOCKET"
   runs the command against it:
   `S=$(for s in /tmp/kova-*.sock; do p=${s#/tmp/kova-}; kill -0 "${p%.sock}" 2>/dev/null && echo "$s"; done | head -1)`.
   An empty `$S` means no Kova is running (say so; do not pipe an empty variable into `nc`).
+  That liveness test is `kill -0 <pid>`, never `ps -p <pid> -o comm=` grepped for the binary path:
+  macOS's `comm` is the bare process name (`kova`), not `/Applications/Kova.app/Contents/MacOS/kova`,
+  so a `'/kova$'` match finds nothing, every iteration is skipped, `$S` comes out empty and the next
+  call fails on the socket instead of on the discovery.
 - **To find the panes that show X, one call — not a hand-written loop**:
   `python3 ~/projects/perso/kova/scripts/find-panes.py '<regex>'` matches the title, cwd,
   conversation name and subject of every live Kova's panes and prints

@@ -249,6 +249,8 @@ fn main() {
         eprintln!("kova: '{}' is not a command. This binary is the Kova app; its only subcommands are `kova ask` and `kova ui`.", word);
         eprintln!("Talk to a running Kova through its socket:");
         eprintln!("  printf '%s' '{{\"cmd\":\"list-panes\"}}' | nc -U \"$KOVA_SOCKET\"");
+        eprintln!("$KOVA_SOCKET is only set inside a Kova pane; from anywhere else the socket is");
+        eprintln!("/tmp/kova-<pid of Kova>.sock — `ls /tmp/kova-*.sock` finds it");
         std::process::exit(2);
     }
 

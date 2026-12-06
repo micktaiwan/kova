@@ -49,7 +49,7 @@ Every response uses the same wrapper:
 | `invalid JSON: ...` | malformed request |
 | `missing "<field>" field` | required field absent |
 | `unknown command: <x>` | typo in `cmd` |
-| `unknown field "<key>" for command "<cmd>"` | a field not accepted by that command (see below) |
+| `unknown field "<key>" for command "<cmd>" (accepts: …)` | a field not accepted by that command; the message goes on to list the fields it does take (see below) |
 | `pane <N> not found` | unknown pane ID |
 | `tab <N> not found` | unknown tab ID |
 | `request too large` | line exceeded 64 KB |
@@ -57,8 +57,10 @@ Every response uses the same wrapper:
 
 Field validation is **strict**: every command accepts only its documented fields
 (plus `cmd`). Any other top-level key is rejected with `unknown field "<key>" for
-command "<cmd>"` rather than silently ignored — so a typo or a field meant for a
-different command fails loudly instead of making the command do something else.
+command "<cmd>"`, followed by the fields the command does take (`accepts: panes, mode,
+trim_trailing_blank_lines`) or `accepts no field besides "cmd"` — so a typo or a field
+meant for a different command fails loudly, names the right one instead of making the
+command do something else.
 
 ## Commands
 
