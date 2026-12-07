@@ -157,7 +157,7 @@ fn keycode_to_special(code: u16) -> Option<Key> {
 /// characters of that row are `&é"'(§è!çà`, so charactersIgnoringModifiers
 /// would turn Cmd+1 into Cmd+& and the `cmd+1` binding would never match.
 /// Keycodes are physical positions, identical on every layout.
-fn keycode_to_digit(code: u16) -> Option<Key> {
+pub(crate) fn keycode_to_digit(code: u16) -> Option<Key> {
     let digit = match code {
         0x12 => '1',
         0x13 => '2',

@@ -355,7 +355,33 @@ pub fn validate(card: &Value, message: Option<&str>, asker: &AskerFacts) -> Resu
             return Err("grant requires a Claude Code asker".into());
         }
     }
-    serde_json::from_value::<Card>(card.clone()).map_err(|e| format!("invalid card: {}", e))
+    serde_json::from_value::<Card>(card.clone())
+        .map(with_other)
+        .map_err(|e| format!("invalid card: {}", e))
+}
+
+/// Id of the free-text button every card carries.
+pub const OTHER_ID: &str = "other";
+
+/// Every card answers "something else": when the asker declared no `other`
+/// (or `autre`) action, Kova appends a free-text "Other" button, and the input
+/// field it needs. The user must never have to misuse another button (a
+/// "Rewrite") to say what the actions did not foresee.
+pub fn with_other(mut card: Card) -> Card {
+    if card.actions.iter().any(|a| a.id == OTHER_ID || a.id == "autre") {
+        return card;
+    }
+    card.actions.push(CardAction {
+        id: OTHER_ID.into(),
+        label: "Other".into(),
+        style: Style::Default,
+        needs_input: true,
+        grant: None,
+    });
+    if card.input.is_none() {
+        card.input = Some(CardInput { placeholder: Some("Your answer".into()) });
+    }
+    card
 }
 
 fn validate_block(block: &Value, i: usize) -> Result<(), String> {
@@ -693,7 +719,11 @@ pub fn validate_view(view: &Value, asker: &AskerFacts) -> Result<ViewDoc, String
         let card = it.get("card").ok_or_else(|| format!("missing {}.card", path))?;
         validate(card, None, asker).map_err(|e| format!("{}.card: {}", path, e))?;
     }
-    serde_json::from_value::<ViewDoc>(view.clone()).map_err(|e| format!("invalid view: {}", e))
+    let mut doc = serde_json::from_value::<ViewDoc>(view.clone()).map_err(|e| format!("invalid view: {}", e))?;
+    for item in &mut doc.cards {
+        item.card = with_other(item.card.clone());
+    }
+    Ok(doc)
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -1015,11 +1045,27 @@ mod tests {
     fn a_valid_card_round_trips_unchanged() {
         let raw = draft_card("Yes, I read it.\n");
         let card = validate(&raw, None, &CLAUDE).unwrap();
-        assert_eq!(serde_json::to_value(&card).unwrap(), raw);
+        let mut expected = raw.clone();
+        expected["actions"].as_array_mut().unwrap().push(json!({"id": "other", "label": "Other", "needs_input": true}));
+        assert_eq!(serde_json::to_value(&card).unwrap(), expected, "unchanged but for the Other button");
         let back: Card = serde_json::from_value(serde_json::to_value(&card).unwrap()).unwrap();
         assert_eq!(back, card);
-        assert_eq!(card.legacy_actions(), vec!["edit", "clear"]);
+        assert_eq!(card.legacy_actions(), vec!["edit", "clear", "other"]);
         assert_eq!(card.primary().unwrap().id, "post");
+    }
+
+    #[test]
+    fn every_card_gets_one_other_button() {
+        let plain = json!({"version": 1, "title": "T", "blocks": [{"type": "text", "text": "b"}], "actions": [{"id": "ok", "label": "OK"}]});
+        let card = validate(&plain, None, &CLAUDE).unwrap();
+        assert_eq!(card.actions.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), vec!["ok", "other"]);
+        assert!(card.action("other").unwrap().needs_input);
+        assert!(card.input.is_some(), "the field Other needs");
+        let mut own = plain.clone();
+        own["actions"] = json!([{"id": "ok", "label": "OK"}, {"id": "autre", "label": "Autre", "needs_input": true}]);
+        own["input"] = json!({"placeholder": "p"});
+        let card = validate(&own, None, &CLAUDE).unwrap();
+        assert_eq!(card.actions.len(), 2, "the asker's own Other is kept, never doubled");
     }
 
     #[test]

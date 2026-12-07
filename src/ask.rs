@@ -2976,9 +2976,9 @@ mod tests {
     fn a_card_fills_the_fallback_fields_for_an_older_kova() {
         let q = card_question(QID, "Hi\n");
         assert_eq!(q.message, "Reply to Alex — Alex asks for a review.");
-        assert_eq!(q.actions, vec!["edit", "later"], "never the grant action");
+        assert_eq!(q.actions, vec!["edit", "later", "other"], "never the grant action");
         assert!(q.input);
-        assert_eq!(q.buttons(), vec!["post", "edit", "later"], "no Other on a card");
+        assert_eq!(q.buttons(), vec!["post", "edit", "later", "other"], "every card gets Other");
     }
 
     #[test]

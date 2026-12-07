@@ -552,6 +552,49 @@ pub(super) fn next_unread_row(
         .copied()
 }
 
+/// Where the row of pane `pane_id` sits: (column, row). `None` when this list
+/// does not show it (attention-only list, bookmarks, an anchored pane).
+pub(super) fn pane_row(columns: &[Vec<SwitcherRow>], pane_id: PaneId) -> Option<(usize, usize)> {
+    columns.iter().enumerate().find_map(|(c, col)| {
+        col.iter()
+            .position(|r| matches!(r, SwitcherRow::Pane { pane_id: id, .. } if *id == pane_id))
+            .map(|r| (c, r))
+    })
+}
+
+/// The digit a key types into the pane number, from its keycode: the number
+/// row reads the same on every layout (AZERTY types `&é"` there without
+/// Shift), and the keypad is the other place digits come from.
+pub(super) fn switcher_digit(keycode: u16) -> Option<char> {
+    if let Some(crate::keybindings::Key::Char(d)) = crate::keybindings::keycode_to_digit(keycode) {
+        return Some(d);
+    }
+    let keypad = match keycode {
+        0x52 => '0',
+        0x53 => '1',
+        0x54 => '2',
+        0x55 => '3',
+        0x56 => '4',
+        0x57 => '5',
+        0x58 => '6',
+        0x59 => '7',
+        0x5B => '8',
+        0x5C => '9',
+        _ => return None,
+    };
+    Some(keypad)
+}
+
+/// The pane number typed so far, with one more digit. Capped at six digits:
+/// pane ids never get there, and the cap keeps the parse from overflowing.
+pub(super) fn push_pane_digit(typed: &str, digit: char) -> String {
+    let mut next: String = typed.trim_start_matches('0').to_string();
+    if next.len() < 6 {
+        next.push(digit);
+    }
+    next
+}
+
 /// Index of the pane row whose position is closest to `target` within `col`.
 /// Every column holds at least one pane (each tab has ≥1 pane), so this always
 /// returns a valid pane index; falls back to 0 only for a degenerate empty column.
@@ -651,6 +694,12 @@ pub(super) struct PaneSwitcherState {
     pub(super) attention: Vec<(PaneId, bool, bool)>,
     /// Subject colours of the boxes (`switcher_subject_colors`).
     pub(super) subject_colors: SubjectColors,
+    /// Pane number typed with the digit keys (`#12` → "12"), empty when none.
+    /// Each digit moves the selection to that pane's row; Enter focuses it,
+    /// even when this list does not show it.
+    pub(super) pane_number: String,
+    /// Some pane, in any tab, has the id `pane_number` — what the title says.
+    pub(super) pane_number_exists: bool,
 }
 
 /// Colour index of each subject box: headers by (tab, name), members by pane.
@@ -1361,6 +1410,8 @@ impl KovaView {
             memory_total,
             attention,
             subject_colors,
+            pane_number: String::new(),
+            pane_number_exists: false,
         });
         self.pane_switcher_clamp_scroll();
         self.request_frame();
@@ -1397,6 +1448,65 @@ impl KovaView {
             *self.ivars().pane_switcher.borrow_mut() = None;
             self.request_frame();
             return;
+        }
+
+        // Digits type a pane number (`#12` in the status bar) and move the
+        // selection to that pane; Backspace takes a digit back. Read by keycode
+        // on purpose (`switcher_digit`), and never with Cmd, Ctrl or Option:
+        // those are other gestures.
+        let flags = event.modifierFlags();
+        let plain = !flags.intersects(
+            NSEventModifierFlags::Command | NSEventModifierFlags::Option | NSEventModifierFlags::Control,
+        );
+        let typed_number = self
+            .ivars()
+            .pane_switcher
+            .borrow()
+            .as_ref()
+            .map(|s| s.pane_number.clone())
+            .unwrap_or_default();
+        let next_number = match switcher_digit(keycode) {
+            Some(d) if plain => Some(push_pane_digit(&typed_number, d)),
+            _ if plain && keycode == 0x33 && !typed_number.is_empty() => {
+                let mut n = typed_number.clone();
+                n.pop();
+                Some(n)
+            }
+            _ => None,
+        };
+        if let Some(number) = next_number {
+            let id = number.parse::<PaneId>().ok();
+            let exists = id.is_some_and(|id| self.ivars().tabs.borrow().iter().any(|t| t.contains(id)));
+            if let Some(state) = self.ivars().pane_switcher.borrow_mut().as_mut() {
+                if let Some((c, r)) = id.and_then(|id| pane_row(&state.columns, id)) {
+                    state.selected_col = c;
+                    state.selected_row = r;
+                }
+                state.pane_number = number;
+                state.pane_number_exists = exists;
+            }
+            self.pane_switcher_clamp_scroll();
+            self.request_frame();
+            return;
+        }
+        // Enter after a number → that pane, wherever it is, even off this list.
+        // No such pane: Enter does nothing rather than focus another one.
+        if keycode == 0x24 && !typed_number.is_empty() {
+            let Ok(id) = typed_number.parse::<PaneId>() else { return };
+            if self.ivars().tabs.borrow().iter().any(|t| t.contains(id)) {
+                *self.ivars().pane_switcher.borrow_mut() = None;
+                self.ipc_focus_pane(id);
+                self.mark_dirty();
+            }
+            return;
+        }
+        // Any other key drops the number: an arrow moves the selection off it.
+        if !typed_number.is_empty() {
+            if let Some(state) = self.ivars().pane_switcher.borrow_mut().as_mut() {
+                state.pane_number.clear();
+                state.pane_number_exists = false;
+            }
+            self.request_frame();
         }
 
         // Enter → focus selected pane; on a subject header, rename the subject.
@@ -2432,6 +2542,41 @@ mod tests {
                     .collect()
             })
             .collect()
+    }
+
+    #[test]
+    fn a_typed_pane_number_finds_its_row_in_any_column() {
+        let mut grid = switcher_grid(&["h..", "hk."]);
+        let mut id = 10;
+        for col in grid.iter_mut() {
+            for row in col.iter_mut() {
+                if let SwitcherRow::Pane { pane_id, .. } = row {
+                    *pane_id = id;
+                    id += 1;
+                }
+            }
+        }
+        assert_eq!(pane_row(&grid, 10), Some((0, 1)));
+        assert_eq!(pane_row(&grid, 12), Some((1, 2)), "the bookmark row is not a pane");
+        assert_eq!(pane_row(&grid, 99), None);
+    }
+
+    #[test]
+    fn digits_come_from_the_number_row_and_the_keypad_only() {
+        assert_eq!(switcher_digit(0x12), Some('1'));
+        assert_eq!(switcher_digit(0x1D), Some('0'));
+        assert_eq!(switcher_digit(0x5C), Some('9'));
+        assert_eq!(switcher_digit(0x52), Some('0'));
+        assert_eq!(switcher_digit(0x00), None, "a letter types nothing");
+        assert_eq!(switcher_digit(0x24), None, "Enter types nothing");
+    }
+
+    #[test]
+    fn a_pane_number_drops_leading_zeros_and_stops_at_six_digits() {
+        assert_eq!(push_pane_digit("", '1'), "1");
+        assert_eq!(push_pane_digit("1", '2'), "12");
+        assert_eq!(push_pane_digit("0", '7'), "7");
+        assert_eq!(push_pane_digit("123456", '7'), "123456");
     }
 
     #[test]

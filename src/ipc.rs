@@ -1822,7 +1822,7 @@ mod tests {
         match parse_command(&ask) {
             Ok(IpcCommand::Ask(q)) => {
                 assert_eq!(q.message, "T — b", "derived when the caller gives none");
-                assert_eq!(q.actions, vec!["ok"]);
+                assert_eq!(q.actions, vec!["ok", "other"]);
                 assert!(q.card.is_some());
             }
             other => panic!("{:?}", other.err()),

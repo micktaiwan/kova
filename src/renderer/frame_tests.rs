@@ -230,6 +230,7 @@ fn under_the_opaque_switcher_output_draws_no_frame_and_keeps_its_flag() {
         filtered: false,
         show_bookmarks: false,
         memory_total: None,
+        pane_number: None,
     };
     let f = Frame { pane_switcher: Some(&ps), window_requested: true, ..Default::default() };
     tick(&mut h, &panes, &f);

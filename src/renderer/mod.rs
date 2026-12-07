@@ -392,6 +392,9 @@ pub struct PaneSwitcherRowRender<'a> {
     /// The subject's color, an index into `TAB_COLORS`: the box's frame and
     /// title bar, as the subject strip draws it. `None` = the default blue.
     pub subject_color: Option<usize>,
+    /// The pane's id, drawn right-aligned before the title (`  2: `): the
+    /// number typed in Cmd+P to jump there. `None` on every other row.
+    pub pane_id: Option<u32>,
 }
 
 /// One column of the pane-switcher overlay: a vertical run of rows holding
@@ -419,11 +422,21 @@ pub struct PaneSwitcherRenderData<'a> {
     /// The memory list is up (`m`): every pane, biggest first. Carries what
     /// they hold together ("13.8 GB") and how many there are, for the title.
     pub memory_total: Option<(String, usize)>,
+    /// A pane number typed with the digit keys, and whether a pane has that
+    /// id: the title then names it in place of the list's own title.
+    pub pane_number: Option<(&'a str, bool)>,
 }
 
 /// Vertical geometry of a list overlay (title + subtitle + scrolling rows),
 /// shared between the renderer and mouse hit-testing so a click maps to the
 /// exact row that was drawn. Computed purely from cell size + viewport height.
+/// The pane number in front of a Cmd+P row: right-aligned on three columns so
+/// the titles line up (`  2: `, ` 21: `, `123: `). A longer id just pushes
+/// its title a few columns further.
+pub fn pane_number_label(id: u32) -> String {
+    format!("{:>3}: ", id)
+}
+
 /// First row the search palette shows: its scroll, moved down just enough to
 /// keep the selected row in view.
 pub fn search_palette_scroll(selected: usize, scroll: usize, max_visible: usize) -> usize {
@@ -958,11 +971,11 @@ pub(super) fn overlay_fingerprint(
     }
     if let Some(ps) = pane_switcher {
         7u8.hash(&mut h);
-        (ps.selected_col, ps.selected_row, ps.filtered, ps.show_bookmarks, &ps.memory_total).hash(&mut h);
+        (ps.selected_col, ps.selected_row, ps.filtered, ps.show_bookmarks, &ps.memory_total, ps.pane_number).hash(&mut h);
         for c in ps.columns {
             c.scroll.hash(&mut h);
             for r in c.rows {
-                (r.text, r.is_header, r.has_bell, r.has_completion, r.minimized, r.working, r.background).hash(&mut h);
+                (r.text, r.is_header, r.has_bell, r.has_completion, r.minimized, r.working, r.background, r.pane_id).hash(&mut h);
                 (r.process, r.bookmarked, r.anchored, r.raf_todo, r.raf_idea).hash(&mut h);
                 (r.subject_header, r.in_subject, r.box_top, r.box_bottom, r.subject_color).hash(&mut h);
             }
@@ -3333,7 +3346,13 @@ impl Renderer {
             .flat_map(|c| c.rows.iter())
             .filter(|r| !r.is_header && (r.has_bell || r.has_completion))
             .count();
-        let title = if data.filtered {
+        let title = if let Some((number, exists)) = data.pane_number {
+            if exists {
+                format!("Go to Pane #{}  \u{2014}  \u{23ce}", number)
+            } else {
+                format!("No Pane #{}", number)
+            }
+        } else if data.filtered {
             // Filtered: the count is of everything the list holds, not just the
             // waiting ones — a bell and a finished command are in here too, and
             // an empty list has to say so rather than look like a bad draw.
@@ -3412,6 +3431,7 @@ impl Renderer {
         } else {
             &[
                 ("\u{2191}\u{2193}\u{2190}\u{2192}", "Navigate"),
+                ("0-9", "Pane #"),
                 ("\u{21e5}", "Next unread"),
                 ("\u{23ce}", "Focus"),
                 ("\u{2318}\u{2191}\u{2193}", "Move"),
@@ -3591,7 +3611,8 @@ impl Renderer {
                     // A subject's members keep the same lead as any pane: the
                     // frame and the title above already say they belong together.
                     let lead = if row.anchored { "     " } else { "    " };
-                    let text = format!("{}{}", lead, row.text);
+                    let number = row.pane_id.map(pane_number_label).unwrap_or_default();
+                    let text = format!("{}{}{}", lead, number, row.text);
                     let (row_fg, row_dim_fg) = if row.bookmarked {
                         (
                             if row.minimized {
@@ -4929,6 +4950,14 @@ fn format_key_combo(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_pane_number_is_right_aligned_on_three_columns() {
+        assert_eq!(super::pane_number_label(2), "  2: ");
+        assert_eq!(super::pane_number_label(21), " 21: ");
+        assert_eq!(super::pane_number_label(123), "123: ");
+        assert_eq!(super::pane_number_label(1234), "1234: ");
+    }
+
     #[test]
     fn switcher_marks_every_pane_the_working_counter_counts() {
         // The bar's ✳N adds working panes and panes resting with background
