@@ -109,6 +109,16 @@ impl SwitcherRow {
 /// nothing to say about. Groups are per-tab (one header followed by its panes),
 /// which is what makes that decision local.
 pub(super) fn retain_attention_rows(groups: Vec<Vec<SwitcherRow>>) -> Vec<Vec<SwitcherRow>> {
+    retain_pane_rows(groups, SwitcherRow::needs_attention)
+}
+
+/// Keep only the panes at work (`Surface::is_at_work`), tab by tab, the same
+/// way.
+pub(super) fn retain_working_rows(groups: Vec<Vec<SwitcherRow>>, at_work: &[PaneId]) -> Vec<Vec<SwitcherRow>> {
+    retain_pane_rows(groups, |r| matches!(r, SwitcherRow::Pane { pane_id, .. } if at_work.contains(pane_id)))
+}
+
+fn retain_pane_rows(groups: Vec<Vec<SwitcherRow>>, keep: impl Fn(&SwitcherRow) -> bool) -> Vec<Vec<SwitcherRow>> {
     groups
         .into_iter()
         .filter_map(|group| {
@@ -117,7 +127,7 @@ pub(super) fn retain_attention_rows(groups: Vec<Vec<SwitcherRow>>) -> Vec<Vec<Sw
                 .into_iter()
                 .filter(|r| match r {
                     SwitcherRow::SubjectHeader { .. } => false,
-                    r => !r.is_pane() || r.needs_attention(),
+                    r => !r.is_pane() || keep(r),
                 })
                 .collect();
             kept.iter().any(|r| r.is_pane()).then_some(kept)
@@ -627,6 +637,10 @@ pub(super) enum SwitcherView {
     /// Every pane in one list, biggest resident memory first (`m`): which
     /// sessions to close when the Mac runs short.
     Memory,
+    /// Only the panes where something runs (`w`, Cmd+Shift+H): an agent
+    /// working or waiting on shells it started, or a program in the
+    /// foreground of a pane with no agent (`Surface::is_at_work`).
+    Working,
 }
 
 /// `b` and `m` each flip between their own list and the open panes; from the
@@ -642,6 +656,7 @@ pub(super) fn view_for_key(unmodified: Option<&str>) -> Option<SwitcherView> {
     match unmodified?.to_lowercase().as_str() {
         "b" => Some(SwitcherView::Bookmarks),
         "m" => Some(SwitcherView::Memory),
+        "w" => Some(SwitcherView::Working),
         _ => None,
     }
 }
@@ -692,6 +707,9 @@ pub(super) struct PaneSwitcherState {
     /// Every pane's (bell, unread completion) when this snapshot was built,
     /// so the tick can tell when a row's dot has gone stale.
     pub(super) attention: Vec<(PaneId, bool, bool)>,
+    /// The panes at work when this snapshot was built: the working list is
+    /// rebuilt when they change.
+    pub(super) at_work: Vec<PaneId>,
     /// Subject colours of the boxes (`switcher_subject_colors`).
     pub(super) subject_colors: SubjectColors,
     /// Pane number typed with the digit keys (`#12` → "12"), empty when none.
@@ -1079,6 +1097,20 @@ impl KovaView {
 
     /// Each pane's (bell, unread completion), as the switcher rows show them:
     /// the focused pane never asks for attention.
+    /// The panes where something runs (`Surface::is_at_work`), every tab:
+    /// what the working list is built from.
+    fn panes_at_work(&self) -> Vec<PaneId> {
+        let mut out = Vec::new();
+        for tab in self.ivars().tabs.borrow().iter() {
+            tab.for_each_pane(&mut |pane| {
+                if pane.is_at_work() {
+                    out.push(pane.id);
+                }
+            });
+        }
+        out
+    }
+
     fn pane_attention(&self) -> Vec<(PaneId, bool, bool)> {
         let mut out = Vec::new();
         let tabs = self.ivars().tabs.borrow();
@@ -1147,10 +1179,15 @@ impl KovaView {
         let rebuild = {
             let mut guard = self.ivars().pane_switcher.borrow_mut();
             let Some(state) = guard.as_mut() else { return };
-            if state.attention == attention {
+            // The working list changes its membership as agents start and
+            // stop: rebuilt like the unread list, its dots come along.
+            let working_moved =
+                state.view == SwitcherView::Working && !state.filtered && state.at_work != self.panes_at_work();
+            if working_moved {
+                true
+            } else if state.attention == attention {
                 return;
-            }
-            if state.filtered {
+            } else if state.filtered {
                 true
             } else {
                 patch_attention(&mut state.columns, &attention);
@@ -1311,7 +1348,11 @@ impl KovaView {
                 groups.push(rows);
             }
         }
-        if !filtered && memory_rows.is_empty() && groups.iter().all(|g| g.iter().all(|r| !r.is_pane())) {
+        if !filtered
+            && view != SwitcherView::Working
+            && memory_rows.is_empty()
+            && groups.iter().all(|g| g.iter().all(|r| !r.is_pane()))
+        {
             return; // nothing to switch to
         }
         let memory_total = memory_view
@@ -1322,7 +1363,7 @@ impl KovaView {
         // an anchor — same reason it is left out of the filtered list.
         if memory_view {
             groups = memory_groups(memory_rows);
-        } else if !filtered {
+        } else if !filtered && view != SwitcherView::Working {
             let tabs = if show_bookmarks { Vec::new() } else { groups };
             // On the bookmark half, an open conversation keeps its row: the pane
             // that holds it is not on screen to stand for it. Only an anchored
@@ -1343,7 +1384,15 @@ impl KovaView {
         // An empty filtered list still opens: the answer "nothing is unread" is
         // one the overlay has to give out loud, and `u` from there shows all the
         // panes again. Only the unfiltered list can refuse to open.
-        let groups = if filtered { retain_attention_rows(groups) } else { groups };
+        let groups = if filtered {
+            retain_attention_rows(groups)
+        } else if view == SwitcherView::Working {
+            // Opens even when empty, like the unread list: "nothing is
+            // working" is the answer, and `w` goes back to all the panes.
+            retain_working_rows(groups, &self.panes_at_work())
+        } else {
+            groups
+        };
 
         // Partition the tab groups into ≤3 contiguous columns, balanced by row
         // count. A group joins the current column unless closing the column now
@@ -1398,6 +1447,7 @@ impl KovaView {
 
         let scroll = vec![0usize; columns.len()];
         let attention = self.pane_attention();
+        let at_work = self.panes_at_work();
         let subject_colors = self.switcher_subject_colors();
         *self.ivars().pane_switcher.borrow_mut() = Some(PaneSwitcherState {
             columns,
@@ -1409,6 +1459,7 @@ impl KovaView {
             view,
             memory_total,
             attention,
+            at_work,
             subject_colors,
             pane_number: String::new(),
             pane_number_exists: false,
@@ -1582,7 +1633,7 @@ impl KovaView {
             .pane_switcher
             .borrow()
             .as_ref()
-            .is_some_and(|s| !s.filtered && s.view != SwitcherView::Memory);
+            .is_some_and(|s| !s.filtered && matches!(s.view, SwitcherView::Panes | SwitcherView::Bookmarks));
         if full_list
             && event.modifierFlags().contains(NSEventModifierFlags::Command)
             && (keycode == 0x7E || keycode == 0x7D)

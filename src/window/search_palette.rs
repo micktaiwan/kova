@@ -462,6 +462,33 @@ fn bookmark_hits(
 ///      of sections 1–4 that only matched that way.
 /// `panes` arrives already ordered by tab (window → tab → pane), so consecutive
 /// grouping by `tab_id` reconstructs the per-tab groups without sorting.
+/// The pane number a query names: `109` or `#109`, the number Cmd+P and the
+/// status bar show. `None` for anything else, so a number inside a longer
+/// query stays an ordinary search term.
+fn pane_number_query(query: &str) -> Option<PaneId> {
+    let digits = query.trim().strip_prefix('#').unwrap_or(query.trim());
+    if digits.is_empty() || digits.len() > 6 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// Start every open pane's row with its number (`#109`), as in Cmd+P and the
+/// status bar: the same pane reads the same everywhere.
+fn number_pane_rows(rows: Vec<SearchRow>) -> Vec<SearchRow> {
+    rows.into_iter()
+        .map(|row| match row {
+            SearchRow::Hit(mut hit) => {
+                if let SearchTarget::Open { pane_id: Some(id), .. } = hit.target {
+                    hit.label = format!("#{}  {}", id, hit.label);
+                }
+                SearchRow::Hit(hit)
+            }
+            other => other,
+        })
+        .collect()
+}
+
 fn run_search_worker(
     query: &str,
     tabs: &[SearchTabSnapshot],
@@ -474,6 +501,16 @@ fn run_search_worker(
     let mut rows: Vec<SearchRow> = Vec::new();
     if terms.is_empty() {
         return rows;
+    }
+
+    // A pane number goes first: the pane it names, whatever its screen says.
+    // The usual search still runs under it, a number can be in a screen too.
+    if let Some(p) = pane_number_query(query).and_then(|n| panes.iter().find(|p| p.pane_id == n)) {
+        rows.push(SearchRow::Header(format!("Pane #{}", p.pane_id)));
+        rows.push(SearchRow::Hit(SearchHit {
+            target: SearchTarget::Open { tab_id: p.tab_id, pane_id: Some(p.pane_id) },
+            label: format!("{} · {}", p.tab_title, p.pane_title),
+        }));
     }
 
     // First, as it refreshes the index the live panes are then matched on.
@@ -621,7 +658,7 @@ fn run_search_worker(
         rows.extend(archived.inside.into_iter().map(|h| SearchRow::Hit(archived_hit(h))));
     }
 
-    rows
+    number_pane_rows(rows)
 }
 
 /// A section title that says when the list below it was cut.
@@ -1612,6 +1649,37 @@ mod tests {
         assert_eq!(title_fit("fix PR review", &split_terms("review pr")), Fit::Word);
         assert_eq!(title_fit("prompts", &split_terms("pr")), Fit::Inside);
         assert_eq!(title_fit("PR", &split_terms("pr kova")), Fit::Absent);
+    }
+
+    #[test]
+    fn a_pane_number_query_is_digits_alone_with_or_without_a_hash() {
+        assert_eq!(pane_number_query("109"), Some(109));
+        assert_eq!(pane_number_query(" #109 "), Some(109));
+        assert_eq!(pane_number_query("#"), None);
+        assert_eq!(pane_number_query("pr 109"), None, "a number among words is a search term");
+        assert_eq!(pane_number_query("10a"), None);
+        assert_eq!(pane_number_query("1234567"), None);
+    }
+
+    #[test]
+    fn open_pane_rows_start_with_their_number_and_nothing_else_does() {
+        let hit = |target, label: &str| SearchRow::Hit(SearchHit { target, label: label.into() });
+        let rows = number_pane_rows(vec![
+            SearchRow::Header("Names".into()),
+            hit(SearchTarget::Open { tab_id: 1, pane_id: Some(109) }, "Work · Bot"),
+            hit(SearchTarget::Open { tab_id: 1, pane_id: None }, "Tab · Work"),
+            hit(SearchTarget::Recall { query: "x".into() }, "x"),
+        ]);
+        let labels: Vec<String> = rows
+            .iter()
+            .map(|r| match r {
+                SearchRow::Hit(h) => h.label.clone(),
+                SearchRow::Header(h) => format!("[{}]", h),
+                #[allow(unreachable_patterns)]
+                _ => String::new(),
+            })
+            .collect();
+        assert_eq!(labels, ["[Names]", "#109  Work · Bot", "Tab · Work", "x"]);
     }
 
     #[test]

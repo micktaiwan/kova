@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Find the Kova panes that match a regex, across every live Kova on the machine.
 
-Usage: find-panes.py PATTERN [--json] [--all]
+Usage: find-panes.py PATTERN [PATTERN ...] [--json] [--all]
 
-PATTERN is a case-insensitive Python regex, matched against each pane's title, cwd,
+Each PATTERN is a case-insensitive Python regex; with several, a pane matching any of them is listed
+(in any order, each anywhere in the fields below). Matched against each pane's title, cwd,
 conversation name (Claude, Codex, Pi, omp or tazu) and subject — i.e. the fields a person
 would type when asking "which pane is at X". Only live Kova sockets are asked: a socket
 file left behind by a Kova that died, or by a host embedding Kova, is skipped, so a dead
@@ -54,10 +55,10 @@ def ask(path, payload, timeout=3.0):
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     flags = {a for a in sys.argv[1:] if a.startswith("--")}
-    if len(args) != 1:
+    if not args:
         print(__doc__, file=sys.stderr)
         sys.exit(2)
-    pat = re.compile(args[0], re.I)
+    pats = [re.compile(a, re.I) for a in args]
     as_json = "--json" in flags
     show_all = "--all" in flags
 
@@ -77,14 +78,14 @@ def main():
             fields = [p.get("title"), p.get("cwd"), p.get("agent_session_name"),
                       p.get("claude_session_name"), p.get("subject")]
             hay = " ".join(f for f in fields if f)
-            if pat.search(hay):
+            if any(p_.search(hay) for p_ in pats):
                 rows.append((path, p))
 
     if as_json:
         print(json.dumps([{"socket": s, "pane": p} for s, p in rows], ensure_ascii=False))
         return
     if not rows:
-        print(f"no pane matches {args[0]!r} (asked {len(sockets)} live Kova socket(s))")
+        print(f"no pane matches {' '.join(args)!r} (asked {len(sockets)} live Kova socket(s))")
         return
     for path, p in rows:
         agent = p.get("agent") or ("dormant " + p["dormant_session_id"]

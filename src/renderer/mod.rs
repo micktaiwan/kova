@@ -419,6 +419,9 @@ pub struct PaneSwitcherRenderData<'a> {
     /// The bookmark half is up: the saved conversations in place of the open
     /// panes (`b`). Changes the title and the hint line, for the same reason.
     pub show_bookmarks: bool,
+    /// The working list is up (`w`): only the panes where something runs.
+    /// Changes the title and the hint line, for the same reason.
+    pub show_working: bool,
     /// The memory list is up (`m`): every pane, biggest first. Carries what
     /// they hold together ("13.8 GB") and how many there are, for the title.
     pub memory_total: Option<(String, usize)>,
@@ -971,7 +974,7 @@ pub(super) fn overlay_fingerprint(
     }
     if let Some(ps) = pane_switcher {
         7u8.hash(&mut h);
-        (ps.selected_col, ps.selected_row, ps.filtered, ps.show_bookmarks, &ps.memory_total, ps.pane_number).hash(&mut h);
+        (ps.selected_col, ps.selected_row, ps.filtered, ps.show_bookmarks, ps.show_working, &ps.memory_total, ps.pane_number).hash(&mut h);
         for c in ps.columns {
             c.scroll.hash(&mut h);
             for r in c.rows {
@@ -3057,6 +3060,11 @@ impl Renderer {
                             kc.open_unread_switcher.as_str(),
                             "switcher, attention only",
                         ),
+                        (
+                            "Working Panes",
+                            kc.open_working_switcher.as_str(),
+                            "switcher, panes where something runs",
+                        ),
                     ],
                 ),
                 (
@@ -3367,6 +3375,17 @@ impl Renderer {
                 1 => "Unread Panes  —  1".to_string(),
                 n => format!("Unread Panes  —  {}", n),
             }
+        } else if data.show_working {
+            let panes = data
+                .columns
+                .iter()
+                .flat_map(|c| c.rows.iter())
+                .filter(|r| !r.is_header)
+                .count();
+            match panes {
+                0 => "Nothing Working".to_string(),
+                n => format!("Working Panes  —  {}", n),
+            }
         } else if let Some((total, panes)) = &data.memory_total {
             format!("Memory  —  {} in {} panes", total, panes)
         } else if data.show_bookmarks {
@@ -3409,6 +3428,15 @@ impl Renderer {
                 ("u", "All panes"),
                 ("esc", "Cancel"),
             ]
+        } else if data.show_working {
+            &[
+                ("\u{2191}\u{2193}\u{2190}\u{2192}", "Navigate"),
+                ("\u{23ce}", "Focus"),
+                ("w", "All panes"),
+                ("m", "Memory"),
+                ("b", "Bookmarks"),
+                ("esc", "Cancel"),
+            ]
         } else if data.memory_total.is_some() {
             &[
                 ("\u{2191}\u{2193}\u{2190}\u{2192}", "Navigate"),
@@ -3416,6 +3444,7 @@ impl Renderer {
                 ("p", "Pause/resume"),
                 ("m", "Open panes"),
                 ("b", "Bookmarks"),
+                ("w", "Working"),
                 ("esc", "Cancel"),
             ]
         } else if data.show_bookmarks {
@@ -3443,6 +3472,7 @@ impl Renderer {
                 ("c", "Subject color"),
                 ("b", "Bookmarks"),
                 ("m", "Memory"),
+                ("w", "Working"),
                 ("\u{2318}B", "Bookmark"),
                 ("\u{2318}\u{21e7}A", "Anchor"),
                 ("u", "Unread only"),

@@ -54,7 +54,7 @@ printf '%s\n' '{"cmd":"list-panes"}' | nc -U "$KOVA_SOCKET"
   so a `'/kova$'` match finds nothing, every iteration is skipped, `$S` comes out empty and the next
   call fails on the socket instead of on the discovery.
 - **To find the panes that show X, one call — not a hand-written loop**:
-  `python3 ~/projects/perso/kova/scripts/find-panes.py '<regex>'` matches the title, cwd,
+  `python3 ~/projects/perso/kova/scripts/find-panes.py '<regex>' ['<regex>' ...]` (several keywords: a pane matching any is listed) matches the title, cwd,
   conversation name and subject of every live Kova's panes and prints
   `socket | pane | tab | agent | name | title | cwd` (`--json` for the raw pane objects). It
   resolves the live sockets itself and exits 0 even with no match: a search that finds nothing is
@@ -214,6 +214,9 @@ Each pane carries `id`, `window`, `tab`, `cwd`, `title`, `focused`, `pid`, `chil
 
 - `working`: the app in the pane is generating or running a tool, read from the Braille spinner
   Claude Code puts in its terminal title.
+- `background_work`: the agent rests at its prompt while shells it started still run (Claude's
+  registry says `shell`). Not counted in `working`: a list of the panes "that are working" needs
+  `working or background_work`, plus panes with no agent where a program holds the foreground.
 - `awaiting`, `awaiting_since`, `awaiting_seen`: the pane declared it waits for the user (see
   `set-pane-status`), since when, and whether it has already been looked at on this Mac since. A
   client walking waiting panes must honor `awaiting_seen`, or it offers panes already read.
@@ -451,7 +454,7 @@ kova ask --dnd                                     # is the user paused? exit 4 
 
 - The card is JSON: `version` 1, `title` (≤ 120 chars), optional `subtitle`, `blocks` (1–20:
   `text` with `**bold**` `_italic_` `` `code` `` `[label](https://…)`, `quote` with `author` /
-  `time`, `code` with `label` for exact text, `fields` key/value rows (`{"type":"fields","items":[{"key":…,"value":…}]}`: the list key is `items`, not `fields`), `divider`, `context`),
+  `time`, `code` with `label` for exact text (a `code` block accepts only `type`, `text`, `label`: no `language`, which is refused `unknown field blocks[i].language`), `fields` key/value rows (`{"type":"fields","items":[{"key":…,"value":…}]}`: the list key is `items`, not `fields`), `divider`, `context`),
   `actions` (1–6: `id` `[a-z0-9_-]`, `label` ≤ 24, `style` `primary`|`default`|`destructive`,
   `needs_input`: requires the card-level `input`), card-level `input: {"placeholder": …}` (the one
   text field; **required as soon as any action has `needs_input: true`**, else the card is refused with

@@ -428,6 +428,9 @@ pub fn surface_json(
         "child_processes": child_json,
         "is_idle": is_idle,
         "working": pane.is_working(),
+        // Resting at its prompt while shells it started still run: not
+        // `working`, yet a quit would cut that work (Cmd+Shift+H lists both).
+        "background_work": pane.has_background_work(),
         "awaiting": pane.is_awaiting(),
         "awaiting_since": pane.awaiting_since(),
         // Whether the waiting pane has been looked at here since it started waiting. A remote

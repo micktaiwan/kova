@@ -278,6 +278,10 @@ pub struct Surface {
     /// running (`set_agent_session`). Between the two, `agent_session` is still
     /// `None`: without this, a quit in that gap would save the pane empty.
     woken: RefCell<Option<crate::session::SavedAgentSession>>,
+    /// The transcript scan `wake` started for background tasks the restart
+    /// cut off (`add_restart_notice`): the resume line waits for its answer,
+    /// read on a thread because a transcript can be tens of MB.
+    restart_scan: RefCell<Option<std::sync::mpsc::Receiver<Option<String>>>>,
     /// The user paused this pane (`p` in Cmd+P): its agent was hung up and the
     /// conversation sits in `dormant` like a launch restore's, except that
     /// showing the pane does not wake it — only `resume_paused` (`p` again),
@@ -473,6 +477,7 @@ impl Surface {
             run_pending: Cell::new(false),
             dormant: RefCell::new(None),
             woken: RefCell::new(None),
+            restart_scan: RefCell::new(None),
             paused: RefCell::new(None),
             open_timer,
             awaiting: Cell::new(AwaitingFlag::default()),
@@ -771,6 +776,18 @@ impl Surface {
         self.agent_session.borrow().as_ref().is_some_and(|s| s.background_shells)
     }
 
+    /// Something runs in this pane that a quit would cut (the working list,
+    /// `w` in Cmd+P): see `at_work`.
+    pub fn is_at_work(&self) -> bool {
+        at_work(
+            self.is_paused(),
+            self.is_working(),
+            self.has_background_work(),
+            self.agent_session.borrow().is_some(),
+            self.fg_process.borrow().is_some(),
+        )
+    }
+
     /// True if the app in this pane says it is waiting for the user, and
     /// nothing observed since contradicts it.
     ///
@@ -861,6 +878,9 @@ impl Surface {
         if !self.is_ready() || self.dormant.borrow().is_some() {
             return;
         }
+        if !self.take_restart_notice() {
+            return;
+        }
         let cmd = self.pending_command.take();
         if let Some(command) = cmd {
             let line = injected_line(&command, self.run_pending.replace(false));
@@ -900,13 +920,78 @@ impl Surface {
         let Some(session) = self.dormant.borrow_mut().take() else {
             return false;
         };
-        self.woken.replace(Some(session));
-        self.touch_active();
         // A paused pane whose resume line is not plain words gets it typed
         // and left for Enter, as a launch restore would (`runs_on_launch`).
-        let runs = self.paused.borrow_mut().take().map_or(true, |p| p.runs);
+        let paused = self.paused.borrow_mut().take();
+        if paused.is_none() {
+            self.add_restart_notice(&session);
+        }
+        self.woken.replace(Some(session));
+        self.touch_active();
+        let runs = paused.map_or(true, |p| p.runs);
         if runs {
             self.run_pending_command();
+        }
+        true
+    }
+
+    /// A launch restore resumes a conversation whose background tasks died
+    /// with the previous Kova: the resume line gets a first message that names
+    /// them (`crate::cut_tasks`), so the agent does not wait for notifications
+    /// that will never come. Passed as `claude`'s prompt argument rather than
+    /// typed once the agent is up: Claude Code submits it itself, with no
+    /// guess about when its input box is ready. The transcript is read on a
+    /// thread; `inject_pending_command` holds the line until it answers.
+    fn add_restart_notice(&self, session: &crate::session::SavedAgentSession) {
+        if session.agent != crate::agent_session::Agent::Claude {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (pane, session) = (self.id, session.clone());
+        let spawned = std::thread::Builder::new().name("kova-cut-tasks".into()).spawn(move || {
+            let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+            let cut = crate::cut_tasks::cut_tasks_of(&home, &session.id, session.config_dir.as_deref());
+            let notice = crate::cut_tasks::restart_notice(session.agent, false, &cut);
+            if notice.is_some() {
+                log::info!(
+                    "Restore: pane {} resumes {} with {} cut background task(s): {}",
+                    pane,
+                    session.id,
+                    cut.len(),
+                    cut.iter().map(|t| t.id.as_str()).collect::<Vec<_>>().join(", ")
+                );
+            }
+            let _ = tx.send(notice);
+        });
+        if spawned.is_ok() {
+            self.restart_scan.replace(Some(rx));
+        }
+    }
+
+    /// Tests: wait for the restart scan to answer, so the next
+    /// `inject_pending_command` does not race the thread.
+    #[cfg(test)]
+    fn settle_restart_scan(&self) {
+        let Some(rx) = self.restart_scan.borrow_mut().take() else { return };
+        let answer = rx.recv().ok().flatten();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = tx.send(answer);
+        self.restart_scan.replace(Some(rx));
+    }
+
+    /// Fold the restart scan's answer into the pending resume line. False
+    /// while the scan still runs: the line must not be typed without it.
+    fn take_restart_notice(&self) -> bool {
+        let answer = match self.restart_scan.borrow().as_ref().map(|rx| rx.try_recv()) {
+            None => return true,
+            Some(Err(std::sync::mpsc::TryRecvError::Empty)) => return false,
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => None,
+            Some(Ok(notice)) => notice,
+        };
+        self.restart_scan.replace(None);
+        if let Some(notice) = answer {
+            let line = self.pending_command.take();
+            self.pending_command.set(line.map(|l| with_prompt(&l, &notice)));
         }
         true
     }
@@ -1085,6 +1170,24 @@ fn new_terminal(cols: u16, rows: u16, config: &Config) -> Arc<RwLock<TerminalSta
 }
 
 /// What `inject_pending_command` writes: the line as is, plus Enter to run it.
+/// Whether a pane is at work. A paused pane is not: its agent was hung up.
+/// An agent is at work when it works (spinner, OSC 7501) or rests at its
+/// prompt while shells it started still run (Claude's registry says
+/// `shell`); resting at its prompt alone, it waits for the user. A pane with
+/// no agent is at work as soon as a program holds its foreground.
+fn at_work(paused: bool, working: bool, background: bool, has_agent: bool, has_foreground: bool) -> bool {
+    if paused {
+        return false;
+    }
+    working || background || (!has_agent && has_foreground)
+}
+
+/// A resume line with `prompt` as the conversation's next message, quoted for
+/// the shell (`claude --resume <id> '<prompt>'`).
+fn with_prompt(line: &str, prompt: &str) -> String {
+    format!("{} {}", line, crate::ask::shell_quote(prompt))
+}
+
 fn injected_line(command: &str, run: bool) -> String {
     if run {
         format!("{}\r", command)
@@ -1368,12 +1471,70 @@ mod tests {
 
         assert!(surface.wake());
         assert_eq!(surface.dormant_session(), None);
+        surface.settle_restart_scan();
         surface.inject_pending_command();
         assert_eq!(drain(&reader), b"claude --resume abc\r", "woken: typed and run");
 
         assert!(!surface.wake(), "a second wake is a no-op");
         surface.inject_pending_command();
         assert!(drain(&reader).is_empty());
+    }
+
+    #[test]
+    fn a_restored_claude_pane_waits_for_the_cut_task_scan_and_gets_its_notice() {
+        use crate::agent_session::Agent;
+        use crate::input::tests::drain;
+        let (surface, reader) = super::Surface::capture(80, 24);
+        surface.pending_command.set(Some("claude --resume abc".into()));
+        surface.sleep_until_shown(crate::session::SavedAgentSession { agent: Agent::Claude, id: "abc".into(), config_dir: None });
+        assert!(surface.wake());
+        assert!(surface.restart_scan.borrow().is_some(), "a launch restore scans the transcript");
+
+        // Stand in for the scan: still running, then answering.
+        let (tx, rx) = std::sync::mpsc::channel();
+        surface.restart_scan.replace(Some(rx));
+        surface.inject_pending_command();
+        assert!(drain(&reader).is_empty(), "the line waits for the scan");
+        tx.send(Some("[Kova] Kova restarted: b1 (it's cut)".into())).unwrap();
+        surface.inject_pending_command();
+        assert_eq!(
+            drain(&reader),
+            b"claude --resume abc '[Kova] Kova restarted: b1 (it'\\''s cut)'\r",
+            "the notice rides on the resume line, quoted"
+        );
+    }
+
+    #[test]
+    fn at_work_covers_every_running_pane_and_no_waiting_one() {
+        use super::at_work;
+        // (paused, working, background, has_agent, has_foreground)
+        assert!(at_work(false, true, false, true, true), "an agent working");
+        assert!(at_work(false, false, true, true, true), "an agent waiting on its background shells");
+        assert!(at_work(false, false, false, false, true), "a program with no agent");
+        assert!(at_work(false, true, false, false, false), "a program reporting working (OSC 7501)");
+        assert!(!at_work(false, false, false, true, true), "an agent at its prompt waits for the user");
+        assert!(!at_work(false, false, false, false, false), "a bare shell");
+        assert!(!at_work(true, false, true, true, false), "a paused pane");
+    }
+
+    #[test]
+    fn a_paused_pane_resumed_never_scans_for_cut_tasks() {
+        let (surface, _reader) = paused_surface("claude --resume abc", true);
+        assert_eq!(surface.resume_paused(), Ok(()));
+        assert!(surface.restart_scan.borrow().is_none());
+    }
+
+    #[test]
+    fn a_scan_with_nothing_cut_leaves_the_line_alone() {
+        use crate::input::tests::drain;
+        let (surface, reader) = super::Surface::capture(80, 24);
+        surface.pending_command.set(Some("claude --resume abc".into()));
+        surface.run_pending_command();
+        let (tx, rx) = std::sync::mpsc::channel();
+        surface.restart_scan.replace(Some(rx));
+        tx.send(None).unwrap();
+        surface.inject_pending_command();
+        assert_eq!(drain(&reader), b"claude --resume abc\r");
     }
 
     fn paused_surface(line: &str, runs: bool) -> (super::Surface, std::os::fd::OwnedFd) {

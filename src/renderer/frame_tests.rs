@@ -229,6 +229,7 @@ fn under_the_opaque_switcher_output_draws_no_frame_and_keeps_its_flag() {
         selected_row: 0,
         filtered: false,
         show_bookmarks: false,
+        show_working: false,
         memory_total: None,
         pane_number: None,
     };

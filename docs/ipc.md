@@ -133,6 +133,7 @@ Response: `{ "data": [ { ... }, ... ] }` where each entry has:
   "child_processes": [ { "pid": 67890, "name": "node", "version": null } ],
   "is_idle": false,
   "working": true,
+  "background_work": false,
   "awaiting": false,
   "awaiting_since": null,
   "awaiting_seen": false,
@@ -180,6 +181,8 @@ The pane switcher, open-pane search results, IPC `title`, and automatic tab titl
 `minimized` is `true` for a pane collapsed with `minimize-pane` (`Cmd+M` by default). Such a pane still runs and is still listed here; it simply takes no layout space and is not drawn. Kova marks it with a `⊟` glyph in the pane switcher and counts it in the status bar. A remote client should keep showing it and mark it the same way rather than filter it out.
 
 `working` is `true` when the app in the pane is actively generating or running a tool, detected from its OSC 0/2 title: Claude Code prepends an **animated Braille spinner glyph** (U+2800–U+28FF, e.g. `⠂`/`⠐`) followed by a space *only while it works*. At the prompt it instead shows an asterisk-like idle marker (`✳ Claude Code`) or a plain title, so the asterisk is explicitly NOT treated as busy. Counting panes with `working: true` therefore gives the number of Claude Code sessions actually busy — as opposed to those merely open and waiting for input (which stay `is_idle: false` too, since the `claude` process is always a child). It reads the live OSC 0/2 title even when a sticky custom title (OSC 1 / manual rename) shadows the display. Kova also shows this count in the global status bar as `✳N` (hidden when zero).
+
+`background_work` is `true` when the pane's agent rests at its prompt while shells it started keep running (Claude Code's session registry says `status: "shell"`). Such a pane is not `working`, but quitting Kova would kill that work; the global status bar's `✳N` counts both, and the working list (Cmd+Shift+H) shows both.
 
 `awaiting` is `true` when the app in the pane has declared, over `set-pane-status`, that it is waiting for the user — and nothing Kova observed since contradicts it. `awaiting_since` is the epoch second at which the wait started (`null` when not waiting), so a client can show how long a session has been unanswered. Unlike `working`, this is *pushed*, not guessed: `working` is inferred from the terminal title, while `awaiting` is a claim the running app makes about itself. See `set-pane-status` for how it is set and, more importantly, for the ways Kova retracts it on its own.
 
@@ -971,13 +974,14 @@ detach-tab  break-pane  merge-tab  merge-window
 rename-tab  rename-pane            (open the inline rename editor)
 open-recent-project  open-search  open-pane-switcher   (open an overlay)
 open-unread-switcher               (the pane switcher, listing only panes with a bell, an unread completion or a question)
+open-working-switcher              (the pane switcher, listing only panes where something runs: agent working or waiting on its background shells, or a program with no agent)
 toggle-bookmark                    (bookmark the focused pane's conversation)
 toggle-anchor  focus-anchor         (anchor the focused pane; jump to the first anchor)
 copy  copy-raw  paste  toggle-filter
 toggle-help  mem-report
 ```
 
-Note: a few actions open an **interactive overlay** that then expects keyboard input — `merge-tab`, `merge-window`, `detach-tab` (when several windows exist), `rename-tab`, `rename-pane`, `open-recent-project`, `open-search`, `open-pane-switcher`, `open-unread-switcher`. For headless automation, prefer the deterministic typed commands where one exists (e.g. `merge-window` with explicit indices, `rename-pane` with a title).
+Note: a few actions open an **interactive overlay** that then expects keyboard input — `merge-tab`, `merge-window`, `detach-tab` (when several windows exist), `rename-tab`, `rename-pane`, `open-recent-project`, `open-search`, `open-pane-switcher`, `open-unread-switcher`, `open-working-switcher`. For headless automation, prefer the deterministic typed commands where one exists (e.g. `merge-window` with explicit indices, `rename-pane` with a title).
 
 ---
 

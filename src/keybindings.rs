@@ -67,6 +67,8 @@ pub enum Action {
     OpenPaneSwitcher,
     /// The same switcher, opened with only the panes asking for something.
     OpenUnreadSwitcher,
+    /// The same switcher, opened on the panes whose agent is working.
+    OpenWorkingSwitcher,
     /// Save the focused pane's conversation to the bookmark list, or drop it if
     /// it is already there.
     ToggleBookmark,
@@ -310,6 +312,7 @@ impl Keybindings {
         bind(&keys.open_search, Action::OpenSearchPalette);
         bind(&keys.open_pane_switcher, Action::OpenPaneSwitcher);
         bind(&keys.open_unread_switcher, Action::OpenUnreadSwitcher);
+        bind(&keys.open_working_switcher, Action::OpenWorkingSwitcher);
         bind(&keys.toggle_bookmark, Action::ToggleBookmark);
         bind(&keys.toggle_anchor, Action::ToggleAnchor);
         bind(&keys.focus_anchor, Action::FocusAnchor);
@@ -413,6 +416,7 @@ pub fn action_from_ipc_name(name: &str) -> Option<Action> {
         "open-search" => Action::OpenSearchPalette,
         "open-pane-switcher" => Action::OpenPaneSwitcher,
         "open-unread-switcher" => Action::OpenUnreadSwitcher,
+        "open-working-switcher" => Action::OpenWorkingSwitcher,
         "toggle-bookmark" => Action::ToggleBookmark,
         "toggle-anchor" => Action::ToggleAnchor,
         "focus-anchor" => Action::FocusAnchor,

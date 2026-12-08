@@ -25,6 +25,7 @@ mod bookmarks;
 mod claude_history;
 mod claude_session;
 mod closed_pane;
+mod cut_tasks;
 mod codex_session;
 mod embed;
 mod events;

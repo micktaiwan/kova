@@ -40,7 +40,7 @@ Cmd+Shift+F searches every pane of every tab at once, and the same palette also 
 Kova tracks which panes have something you have not seen — a bell, or a command that finished while you were looking elsewhere — and routes you to them instead of making you hunt.
 
 - Cmd+J jumps to the next unread pane, across tabs and windows, and falls back to an idle Claude Code session when nothing is unread. A banner names the tier it landed in.
-- Cmd+P opens the tab/pane switcher: every tab with its panes, arrows or click to pick, Enter to focus. `u` flips it to the panes asking for something; Cmd+Shift+J opens that filtered list directly. `m` lists every pane by the memory its processes hold, biggest first.
+- Cmd+P opens the tab/pane switcher: every tab with its panes, arrows or click to pick, Enter to focus. `u` flips it to the panes asking for something; Cmd+Shift+J opens that filtered list directly. `m` lists every pane by the memory its processes hold, biggest first. `w` (or Cmd+Shift+H) keeps only the panes where something runs: an agent working, an agent waiting on shells it started in the background, or a program running in a pane with no agent.
 - Each Cmd+P pane row starts with the pane's number, right-aligned on three columns (`  2: title`). Typing digits in Cmd+P goes to a pane by that number (also the `#12` at the left of its status bar): the selection jumps to that pane's row as you type, the title says `Go to Pane #12` or `No Pane #12`, Backspace takes a digit back, and Enter focuses it, even on a list that does not show it (unread, bookmarks).
 - `p` on a Cmd+P row pauses the pane: its agent (Claude Code, Codex, Pi, omp, tazu) is hung up and its RAM freed, the shell stays, and the row keeps the conversation's name with `paused` at its end. Nothing asks for confirmation: a pane whose agent is working (a turn in progress, or shells it started) is simply not paused, and the row says so. `p` again resumes the conversation. Showing a paused pane does not wake it, and it stays paused when Kova is relaunched.
 - Auto-pause (off by default): an agent idle and out of focus for `[agents] auto_pause_hours` is paused the same way, by Kova itself, and focusing its pane brings the conversation back. Turned on and tuned in the config or live with the `auto-pause` IPC command, which saves the change to the config file.
@@ -142,9 +142,10 @@ focus_border_color = [0.4, 0.6, 1.0]
 | Cmd+R | Repaint focused pane (force redraw via SIGWINCH) |
 | Cmd+F | Search scrollback |
 | Ctrl+L | Passed to the app as usual, and clears Kova's scrollback with it (not in alt-screen) |
-| Cmd+Shift+F | Global search (all tabs and panes, bookmarks, plus closed Claude sessions) |
+| Cmd+Shift+F | Global search (all tabs and panes, bookmarks, plus closed Claude sessions); `109` or `#109` puts that pane first, and every open pane row starts with its number |
 | Cmd+P | Tab/pane switcher |
 | Cmd+Shift+J | Pane switcher, unread panes only |
+| Cmd+Shift+H | Pane switcher, panes where something runs only |
 | Cmd+B | Bookmark the focused pane's conversation (toggle) |
 | Cmd+Shift+A | Anchor the focused pane's conversation (toggle) |
 | Cmd+A | Go to the first anchor |

@@ -1687,6 +1687,9 @@ impl KovaView {
             Action::OpenUnreadSwitcher => {
                 self.open_pane_switcher(true, switcher::SwitcherView::Panes)
             }
+            Action::OpenWorkingSwitcher => {
+                self.open_pane_switcher(false, switcher::SwitcherView::Working)
+            }
             Action::ToggleBookmark => self.do_toggle_bookmark(),
             Action::ToggleAnchor => self.do_toggle_anchor(),
             Action::FocusAnchor => self.do_focus_anchor(),
