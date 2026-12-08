@@ -1079,12 +1079,20 @@ impl Surface {
             return Err(PauseRefusal::Working);
         }
         let last_command = self.last_command();
-        let Some(line) = crate::agent_session::resume_command(
-            session.agent,
-            &session.id,
-            last_command.as_deref(),
-            session.config_dir.as_deref(),
-        ) else {
+        let via_launcher = session.agent == crate::agent_session::Agent::Claude
+            && session.pid.is_some_and(|pid| crate::claude_session::resumes_via_launcher(pid, &session.id));
+        let Some(line) = via_launcher
+            .then(|| crate::claude_session::launcher_resume_command(last_command.as_deref(), &session.id))
+            .flatten()
+            .or_else(|| {
+                crate::agent_session::resume_command(
+                    session.agent,
+                    &session.id,
+                    last_command.as_deref(),
+                    session.config_dir.as_deref(),
+                )
+            })
+        else {
             return Err(PauseRefusal::NoResumeLine);
         };
         let title = self.display_title(None, "").trim().to_string();
@@ -1099,6 +1107,7 @@ impl Surface {
             agent: session.agent,
             id: session.id,
             config_dir: session.config_dir,
+            via_launcher,
         });
         self.set_paused((!title.is_empty()).then_some(title), runs, auto);
         self.clear_awaiting();
@@ -1463,7 +1472,7 @@ mod tests {
         use crate::input::tests::drain;
         let (surface, reader) = super::Surface::capture(80, 24);
         surface.pending_command.set(Some("claude --resume abc".into()));
-        surface.sleep_until_shown(crate::session::SavedAgentSession { agent: Agent::Claude, id: "abc".into(), config_dir: None });
+        surface.sleep_until_shown(crate::session::SavedAgentSession { agent: Agent::Claude, id: "abc".into(), config_dir: None, via_launcher: false });
         assert_eq!(surface.dormant_session_id().as_deref(), Some("abc"));
 
         surface.inject_pending_command();
@@ -1486,7 +1495,7 @@ mod tests {
         use crate::input::tests::drain;
         let (surface, reader) = super::Surface::capture(80, 24);
         surface.pending_command.set(Some("claude --resume abc".into()));
-        surface.sleep_until_shown(crate::session::SavedAgentSession { agent: Agent::Claude, id: "abc".into(), config_dir: None });
+        surface.sleep_until_shown(crate::session::SavedAgentSession { agent: Agent::Claude, id: "abc".into(), config_dir: None, via_launcher: false });
         assert!(surface.wake());
         assert!(surface.restart_scan.borrow().is_some(), "a launch restore scans the transcript");
 
@@ -1541,7 +1550,7 @@ mod tests {
         use crate::agent_session::Agent;
         let (surface, reader) = super::Surface::capture(80, 24);
         surface.pending_command.set(Some(line.into()));
-        surface.sleep_until_shown(crate::session::SavedAgentSession { agent: Agent::Claude, id: "abc".into(), config_dir: None });
+        surface.sleep_until_shown(crate::session::SavedAgentSession { agent: Agent::Claude, id: "abc".into(), config_dir: None, via_launcher: false });
         surface.set_paused(Some("Fix the parser".into()), runs, false);
         (surface, reader)
     }
@@ -1672,7 +1681,7 @@ mod tests {
 
         let (surface, reader) = super::Surface::capture(80, 24);
         surface.pending_command.set(Some("claude --resume abc".into()));
-        surface.sleep_until_shown(crate::session::SavedAgentSession { agent: Agent::Claude, id: "abc".into(), config_dir: None });
+        surface.sleep_until_shown(crate::session::SavedAgentSession { agent: Agent::Claude, id: "abc".into(), config_dir: None, via_launcher: false });
         surface.set_paused(Some("Fix the parser".into()), true, true);
         assert!(surface.is_auto_paused());
         assert!(surface.resume_if_auto_paused());
@@ -1687,7 +1696,7 @@ mod tests {
         use crate::input::tests::drain;
         let (surface, reader) = super::Surface::capture(80, 24);
         surface.pending_command.set(Some("claude --resume abc".into()));
-        surface.sleep_until_shown(crate::session::SavedAgentSession { agent: Agent::Claude, id: "abc".into(), config_dir: None });
+        surface.sleep_until_shown(crate::session::SavedAgentSession { agent: Agent::Claude, id: "abc".into(), config_dir: None, via_launcher: false });
         surface.cancel_sleep();
         assert_eq!(surface.dormant_session(), None);
         assert!(!surface.wake(), "nothing left to wake");
@@ -1706,7 +1715,7 @@ mod tests {
         use crate::agent_session::{Agent, AgentSession};
         let (surface, _reader) = super::Surface::capture(80, 24);
         surface.pending_command.set(Some("claude --resume abc".into()));
-        surface.sleep_until_shown(crate::session::SavedAgentSession { agent: Agent::Claude, id: "abc".into(), config_dir: None });
+        surface.sleep_until_shown(crate::session::SavedAgentSession { agent: Agent::Claude, id: "abc".into(), config_dir: None, via_launcher: false });
         assert!(surface.wake());
         assert_eq!(surface.dormant_session(), None);
         assert_eq!(

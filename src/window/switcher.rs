@@ -237,14 +237,74 @@ pub(super) fn outdent_steps(panes: &[Option<String>], p: usize) -> usize {
         .unwrap_or(0)
 }
 
+/// The tab's order once `joining` panes have come into a box whose members
+/// were `anchors`: the joiners, in their own order, right after the last
+/// anchor. `None` when nothing has to move — no anchor (a new box), or the
+/// anchors and joiners already form one run, as when Cmd+Up/Down steps a pane
+/// into the box next to it. Without this, Cmd+P gathers the box under its
+/// first member while the joiner stays far away on screen.
+pub(super) fn join_order(order: &[PaneId], anchors: &[PaneId], joining: &[PaneId]) -> Option<Vec<PaneId>> {
+    let pos = |id: &PaneId| order.iter().position(|o| o == id);
+    let last_anchor = anchors.iter().filter_map(pos).max()?;
+    let all: Vec<usize> = anchors.iter().chain(joining).filter_map(pos).collect();
+    let (lo, hi) = (*all.iter().min()?, *all.iter().max()?);
+    if hi - lo + 1 == all.len() {
+        return None;
+    }
+    let joiners: Vec<PaneId> = order.iter().copied().filter(|id| joining.contains(id)).collect();
+    let mut out = Vec::with_capacity(order.len());
+    for (i, id) in order.iter().enumerate() {
+        if !joining.contains(id) {
+            out.push(*id);
+        }
+        if i == last_anchor {
+            out.extend(&joiners);
+        }
+    }
+    Some(out)
+}
+
+/// Move `joining` next to the other members of `name` (`join_order`).
+/// Returns whether the layout moved.
+pub(super) fn gather_into_subject(tab: &mut Tab, name: &str, joining: &[PaneId]) -> bool {
+    let order = tab.pane_subjects();
+    let ids: Vec<PaneId> = order.iter().map(|(id, _)| *id).collect();
+    let anchors: Vec<PaneId> = order
+        .iter()
+        .filter(|(id, s)| s.as_deref() == Some(name) && !joining.contains(id))
+        .map(|(id, _)| *id)
+        .collect();
+    match join_order(&ids, &anchors, joining) {
+        Some(new_order) => tab.reorder_panes(&new_order),
+        None => false,
+    }
+}
+
+/// Rename a subject (`Tab::rename_subject`). Merged into a subject the tab
+/// already has, the renamed panes move right after that subject's members,
+/// which keeps its place. Returns whether the layout moved.
+pub(super) fn rename_and_gather(tab: &mut Tab, old: &str, new: &str) -> bool {
+    let merging = old != new && tab.subjects.iter().any(|s| s == new);
+    let joining: Vec<PaneId> = tab
+        .pane_subjects()
+        .into_iter()
+        .filter(|(_, s)| s.as_deref() == Some(old))
+        .map(|(id, _)| id)
+        .collect();
+    tab.rename_subject(old, new);
+    merging && gather_into_subject(tab, new, &joining)
+}
+
 /// File the pane under `name` in its tab: Cmd+Right's effect, and the
 /// `set-pane-subject` command's. A name the tab lacks is added to its list.
-/// Nothing moves on screen. Returns whether the subject was created, `None`
-/// when the tab holds no such pane.
+/// A pane far from the box's members moves right after the last one, so the
+/// layout shows the box as Cmd+P draws it. Returns whether the subject was
+/// created, `None` when the tab holds no such pane.
 pub(super) fn file_under_subject(tab: &mut Tab, pane_id: PaneId, name: &str) -> Option<bool> {
     tab.pane(pane_id)?;
     let created = tab.add_subject(name);
     tab.pane_mut(pane_id)?.subject = Some(name.to_string());
+    gather_into_subject(tab, name, &[pane_id]);
     Some(created)
 }
 
@@ -2182,6 +2242,9 @@ impl KovaView {
             let Some(tab) = tabs.iter_mut().find(|t| t.pane(pane_id).is_some()) else { return };
             file_under_subject(tab, pane_id, &name);
         }
+        // Filing may have moved the pane next to its box: sizes follow places.
+        self.resize_all_panes();
+        self.mark_dirty();
         if self.ivars().pane_switcher.borrow().is_none() {
             return;
         }
@@ -2349,8 +2412,10 @@ impl KovaView {
         {
             let mut tabs = self.ivars().tabs.borrow_mut();
             let Some(t) = tabs.iter_mut().find(|t| t.id == tab) else { return };
-            t.rename_subject(old, &new);
+            rename_and_gather(t, old, &new);
         }
+        self.resize_all_panes();
+        self.mark_dirty();
         self.set_transient_status(&format!("Renamed subject {} to {}", old, new));
         if self.ivars().pane_switcher.borrow().is_some() {
             self.pane_switcher_reselect_subject(tab, &new);
@@ -3244,14 +3309,47 @@ mod tests {
         assert_eq!(file_under_subject(&mut tab, ic, "auth"), Some(false), "an existing one is joined");
         assert_eq!(tab.subjects, ["auth"]);
         assert_eq!(file_under_subject(&mut tab, 9999, "auth"), None);
+        // Filed from afar, the pane moved right after the box's last member.
+        let auth = || Some("auth".to_string());
+        assert_eq!(tab.pane_subjects(), vec![(ia, auth()), (ic, auth()), (ib, None)]);
 
         assert_eq!(take_out_of_subject(&mut tab, ib), None, "not in a subject");
         // The first member leaves past the last one: it lands under the box.
         assert_eq!(take_out_of_subject(&mut tab, ia), Some(true));
         let order: Vec<_> = tab.pane_subjects();
-        assert_eq!(order, vec![(ib, None), (ic, Some("auth".to_string())), (ia, None)]);
+        assert_eq!(order, vec![(ic, auth()), (ia, None), (ib, None)]);
         assert_eq!(take_out_of_subject(&mut tab, ic), Some(false), "the last member stays put");
         assert_eq!(tab.subjects, ["auth"], "the subject stays, empty");
+    }
+
+    #[test]
+    fn joiners_land_after_the_box_unless_already_next_to_it() {
+        // Torn: 9 joins the box 1,2 from the end of the tab.
+        assert_eq!(join_order(&[1, 2, 3, 4, 9], &[1, 2], &[9]), Some(vec![1, 2, 9, 3, 4]));
+        // Torn the other way: the joiner sat before the box.
+        assert_eq!(join_order(&[9, 3, 1, 2, 4], &[1, 2], &[9]), Some(vec![3, 1, 2, 9, 4]));
+        // Already next to it, above or below: Cmd+Up/Down stepping in.
+        assert_eq!(join_order(&[3, 1, 2, 9, 4], &[1, 2], &[9]), None);
+        assert_eq!(join_order(&[3, 9, 1, 2, 4], &[1, 2], &[9]), None);
+        // A new box has no member to join.
+        assert_eq!(join_order(&[1, 2, 3], &[], &[2]), None);
+        // Several joiners keep their own order.
+        assert_eq!(join_order(&[7, 1, 3, 8], &[1], &[7, 8]), Some(vec![1, 7, 8, 3]));
+    }
+
+    #[test]
+    fn merging_subjects_gathers_the_renamed_panes_under_the_kept_box() {
+        let panes: Vec<Pane> = (0..4).map(|_| Pane::capture(10, 2).0).collect();
+        let ids: Vec<PaneId> = panes.iter().map(|p| p.id).collect();
+        let mut tab = Tab::with_columns(panes.into_iter().map(|p| vec![p]).collect());
+        file_under_subject(&mut tab, ids[0], "scim");
+        file_under_subject(&mut tab, ids[3], "other");
+        assert!(rename_and_gather(&mut tab, "other", "scim"), "the far pane moved");
+        let order: Vec<PaneId> = tab.pane_subjects().into_iter().map(|(id, _)| id).collect();
+        assert_eq!(order, vec![ids[0], ids[3], ids[1], ids[2]]);
+        assert_eq!(tab.subjects, ["scim"]);
+        // A plain rename moves nothing.
+        assert!(!rename_and_gather(&mut tab, "scim", "auth"));
     }
 
     #[test]

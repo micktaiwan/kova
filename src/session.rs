@@ -183,6 +183,11 @@ pub struct SavedAgentSession {
     /// `claude_session::resume_command`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_dir: Option<String>,
+    /// Claude only: its launcher asked to reopen the conversation itself
+    /// (`claude_session::RESUME_VIA_LAUNCHER_ENV`), so the resume line goes
+    /// through the pane's last command (`claude_session::launcher_resume_command`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub via_launcher: bool,
 }
 
 /// Legacy column format (v3) — kept for backward compat reading.
@@ -334,7 +339,11 @@ fn session_to_save(
     live: Option<crate::agent_session::AgentSession>,
     dormant: Option<SavedAgentSession>,
 ) -> Option<SavedAgentSession> {
-    live.map(|s| SavedAgentSession { agent: s.agent, id: s.id, config_dir: s.config_dir })
+    live.map(|s| {
+        let via_launcher = s.agent == crate::agent_session::Agent::Claude
+            && s.pid.is_some_and(|pid| crate::claude_session::resumes_via_launcher(pid, &s.id));
+        SavedAgentSession { agent: s.agent, id: s.id, config_dir: s.config_dir, via_launcher }
+    })
         .or(dormant)
 }
 
@@ -703,7 +712,13 @@ fn restore_command(sp: &SavedPane) -> Option<String> {
 /// The resume line of the agent the pane was running at snapshot time, if any.
 fn agent_resume_line(sp: &SavedPane) -> Option<String> {
     let session = saved_agent_session(sp)?;
-    crate::agent_session::resume_command(session.agent, &session.id, sp.last_command.as_deref(), session.config_dir.as_deref())
+    session
+        .via_launcher
+        .then(|| crate::claude_session::launcher_resume_command(sp.last_command.as_deref(), &session.id))
+        .flatten()
+        .or_else(|| {
+            crate::agent_session::resume_command(session.agent, &session.id, sp.last_command.as_deref(), session.config_dir.as_deref())
+        })
 }
 
 /// The agent conversation the pane was running at snapshot time, if any.
@@ -714,6 +729,7 @@ fn saved_agent_session(sp: &SavedPane) -> Option<SavedAgentSession> {
             agent: crate::agent_session::Agent::Claude,
             id: id.clone(),
             config_dir: None,
+            via_launcher: false,
         })
     })
 }
@@ -1176,6 +1192,7 @@ fn recover_agent_sessions_by_title(session: &mut Session, home: &Path) {
             agent: crate::agent_session::Agent::Omp,
             id: found.id,
             config_dir: None,
+            via_launcher: false,
         });
     }
     drop_shared_recovered_sessions(session);
@@ -1292,6 +1309,7 @@ mod tests {
             agent: crate::agent_session::Agent::Omp,
             id: "01a17eab-44d5-7315-878f-1c81149f5013".into(),
             config_dir: None,
+            via_launcher: false,
         });
         let (line, run) = reopen_line(&agent);
         assert_eq!(
@@ -1361,7 +1379,7 @@ mod tests {
     #[test]
     fn a_pane_still_asleep_is_saved_with_its_conversation() {
         use crate::agent_session::{Agent, AgentSession};
-        let asleep = Some(SavedAgentSession { agent: Agent::Codex, id: "sleeping".into(), config_dir: None });
+        let asleep = Some(SavedAgentSession { agent: Agent::Codex, id: "sleeping".into(), config_dir: None, via_launcher: false });
         let saved = session_to_save(None, asleep.clone()).expect("not forgotten");
         assert_eq!((saved.agent, saved.id.as_str()), (Agent::Codex, "sleeping"));
 
@@ -1449,6 +1467,7 @@ mod tests {
             agent: crate::agent_session::Agent::Codex,
             id: "codex-id".into(),
             config_dir: None,
+            via_launcher: false,
         });
 
         let mut session = Session {
@@ -1498,6 +1517,7 @@ mod tests {
                 agent: crate::agent_session::Agent::Claude,
                 id: id.into(),
                 config_dir: None,
+                via_launcher: false,
             });
             sp
         };
@@ -1515,7 +1535,7 @@ mod tests {
 
         // Another agent's conversation is not looked up under ~/.claude.
         let mut codex = pane("/a");
-        codex.agent_session = Some(SavedAgentSession { agent: crate::agent_session::Agent::Codex, id: "c".into(), config_dir: None });
+        codex.agent_session = Some(SavedAgentSession { agent: crate::agent_session::Agent::Codex, id: "c".into(), config_dir: None, via_launcher: false });
         forget_unwritten_claude_session(&mut codex, &home);
         assert!(codex.agent_session.is_some());
         let _ = std::fs::remove_dir_all(&home);
@@ -1556,6 +1576,7 @@ mod tests {
             agent: crate::agent_session::Agent::Codex,
             id: "01a07651-015e-78a3-97f2-2eaf0f0cd663".into(),
             config_dir: None,
+            via_launcher: false,
         });
         assert_eq!(
             restore_command(&sp).as_deref(),
@@ -1652,6 +1673,7 @@ mod tests {
             agent: crate::agent_session::Agent::Pi,
             id: id.into(),
             config_dir: None,
+            via_launcher: false,
         });
         sp
     }
@@ -1694,6 +1716,33 @@ mod tests {
     }
 
     #[test]
+    fn a_conversation_whose_launcher_asked_for_it_restores_through_the_launcher() {
+        let mut sp = pane("/a");
+        sp.last_command = Some("bot-cli session".into());
+        sp.agent_session = Some(SavedAgentSession {
+            agent: crate::agent_session::Agent::Claude,
+            id: "abc".into(),
+            config_dir: None,
+            via_launcher: true,
+        });
+        assert_eq!(restore_command(&sp).as_deref(), Some("bot-cli session --resume abc"));
+        assert!(runs_on_launch(&sp));
+        // The flag round-trips through the session file, and is left out when false.
+        let json = serde_json::to_string(sp.agent_session.as_ref().unwrap()).unwrap();
+        assert!(json.contains("\"via_launcher\":true"), "{}", json);
+        let back: SavedAgentSession = serde_json::from_str(&json).unwrap();
+        assert!(back.via_launcher);
+        // Without the flag, the same pane keeps the plain resume line.
+        sp.agent_session.as_mut().unwrap().via_launcher = false;
+        assert_eq!(restore_command(&sp).as_deref(), Some("claude --resume abc"));
+        assert!(!serde_json::to_string(sp.agent_session.as_ref().unwrap()).unwrap().contains("via_launcher"));
+        // A last command that is not a plain launcher call falls back to it too.
+        sp.agent_session.as_mut().unwrap().via_launcher = true;
+        sp.last_command = Some("bot-cli | tee log".into());
+        assert_eq!(restore_command(&sp).as_deref(), Some("claude --resume abc"));
+    }
+
+    #[test]
     fn the_agent_recorded_at_quit_beats_the_legacy_claude_field() {
         // A file written by an older build carries `claude_session`; one written
         // now carries `agent_session`, and that is the pane's real agent.
@@ -1703,6 +1752,7 @@ mod tests {
             agent: crate::agent_session::Agent::Codex,
             id: "codex-id".into(),
             config_dir: None,
+            via_launcher: false,
         });
         assert_eq!(restore_command(&sp).as_deref(), Some("codex resume codex-id"));
     }
@@ -1715,6 +1765,7 @@ mod tests {
             agent: crate::agent_session::Agent::Claude,
             id: "abc".into(),
             config_dir: Some("/Users/x/.claude-proxy".into()),
+            via_launcher: false,
         });
         assert_eq!(restore_command(&sp).as_deref(), Some("proxy-cc --resume abc"));
         assert!(runs_on_launch(&sp));
@@ -1747,6 +1798,7 @@ mod tests {
             agent: crate::agent_session::Agent::Codex,
             id: "codex-id".into(),
             config_dir: None,
+            via_launcher: false,
         });
         assert!(runs_on_launch(&codex));
 

@@ -896,7 +896,7 @@ A subject is a named group of panes inside one tab, drawn in `Cmd+P` as a box un
 { "cmd": "set-pane-subject", "pane_id": 42, "subject": null }
 ```
 
-With a name, files the pane under that subject of its own tab, as `Cmd+→` does; a name the tab does not have yet creates the subject. A pane already in another subject moves to this one. Nothing moves on screen. With `null`, takes the pane out of its subject, as `Cmd+←` does: a pane from the middle of the box moves past its last member, so it lands right under the box, and the subject stays even left empty. Taking out a pane that is in no subject does nothing and is not an error.
+With a name, files the pane under that subject of its own tab, as `Cmd+→` does; a name the tab does not have yet creates the subject. A pane already in another subject moves to this one. A pane that is not next to the subject's members moves on screen right after the last one, so the layout shows the box as `Cmd+P` draws it; one already next to the box stays put. With `null`, takes the pane out of its subject, as `Cmd+←` does: a pane from the middle of the box moves past its last member, so it lands right under the box, and the subject stays even left empty. Taking out a pane that is in no subject does nothing and is not an error.
 
 `subject` is required (a forgotten field never reads as "take it out"). The name is trimmed; it must not be empty, hold a control character, or exceed 200 characters. An open `Cmd+P` is redrawn with the new boxes.
 
@@ -910,7 +910,7 @@ Response: `{ "ok": true, "data": { "tab_id": 3, "subject": "auth", "created": fa
 { "cmd": "rename-subject", "tab_id": 3, "name": "auth", "new_name": "login" }
 ```
 
-Renames the subject in place, its panes following, as Enter on its header in `Cmd+P` does. A `new_name` the tab already has merges the two: the renamed subject's panes join the other one, which keeps its place. Names are checked as in `set-pane-subject`.
+Renames the subject in place, its panes following, as Enter on its header in `Cmd+P` does. A `new_name` the tab already has merges the two: the renamed subject's panes join the other one, which keeps its place, and move on screen right after its members unless they already sit next to them. Names are checked as in `set-pane-subject`.
 
 Response: `{ "ok": true, "data": { "merged": false } }`. Errors: `tab <id> not found`, `tab <id> has no subject "<name>"`.
 

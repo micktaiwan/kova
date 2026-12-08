@@ -298,7 +298,7 @@ or pressing `c` on the header in `Cmd+P`; `n` on the header or on a member opens
 box, where its columns end and in its first member's directory); an empty subject
 has `pane_ids: []`. A subject belongs to its tab: the same name in two tabs is two subjects, so
 `rename-subject` and `delete-subject` take the `tab_id` from `list-subjects`. `set-pane-subject`
-creates the subject in the pane's tab when the name is new (`created: true`). `delete-subject`
+creates the subject in the pane's tab when the name is new (`created: true`), and moves a pane that sits away from the subject's members right after the last one; a merge by `rename-subject` does the same for the renamed panes. `delete-subject`
 asks nothing, unlike `Cmd+⌫` in `Cmd+P`: the panes stay open, out of any box. To follow changes,
 `subscribe` to `subjects`: each event carries the whole list again.
 
@@ -318,6 +318,14 @@ asks nothing, unlike `Cmd+⌫` in `Cmd+P`: the panes stay open, out of any box. 
   bookmark row removes it after a confirmation. Kova does not check that the transcript still
   exists: Claude Code deletes transcripts idle longer than `cleanupPeriodDays`, and such a bookmark
   reopens on an error.
+- **A launcher that sets variables a Claude session depends on** (a bot started with its own
+  env) loses them when a Kova restart resumes the pane with a bare `claude --resume <id>`. To be
+  reopened through itself instead, the launcher puts `KOVA_RESUME_VIA_LAUNCHER=1` in the
+  environment of the `claude` it starts: Kova reads it from that process at snapshot time, and the
+  restore (and a pause) types the pane's last command, stripped of its session flags and prompt,
+  plus `--resume <id>` (and the restart notice as a last quoted argument). So the launcher must
+  pass `--resume <id> [prompt]` on to Claude Code. Falls back to the plain line when the last
+  command is not a plain launcher call (pipeline, env prefix, `$`, quotes).
 - Inside `Cmd+P`, `Cmd+Shift+A` and `Cmd+B` toggle the selected row without an alert.
 
 ## "Read pane N" = read its whole conversation, not its screen

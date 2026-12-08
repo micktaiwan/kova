@@ -450,6 +450,9 @@ pub fn search_palette_scroll(selected: usize, scroll: usize, max_visible: usize)
     }
 }
 
+/// Text scale of the search palette's body: 1.0, the glyph atlas's own size.
+const SEARCH_BODY_SCALE: f32 = 1.0;
+
 pub struct OverlayListGeometry {
     pub content_top: f32,
     pub row_height: f32,
@@ -4232,7 +4235,7 @@ impl Renderer {
     /// renderer and the mouse hit-testing so a click lands on the row drawn.
     pub fn search_palette_list_geometry(&self, viewport_h: f32) -> OverlayListGeometry {
         let cell_h = self.ctx.atlas.cell_height;
-        let scaled_cell_h = cell_h * 1.3;
+        let scaled_cell_h = cell_h * SEARCH_BODY_SCALE;
         let row_height = scaled_cell_h * 1.6;
         // Title, subtitle, input box, status line: see the build function.
         let content_top = cell_h * 3.0
@@ -4260,15 +4263,16 @@ impl Renderer {
         let cell_w = self.ctx.atlas.cell_width;
         let cell_h = self.ctx.atlas.cell_height;
 
-        // Dim the world behind the palette.
+        // Opaque backdrop, as Cmd+P's: at 0.85 the pane behind showed through
+        // and its text ran into the results.
         push_bg_quad_alpha(
             vertices,
             0.0,
             0.0,
             viewport_w,
             viewport_h,
-            [0.0, 0.0, 0.0],
-            0.85,
+            [0.04, 0.04, 0.05],
+            1.0,
         );
 
         let no_bg = [0.0, 0.0, 0.0, 0.0];
@@ -4280,26 +4284,19 @@ impl Renderer {
         let caret_fg = [1.0, 1.0, 1.0];
 
         let title_scale = 1.8_f32;
-        let body_scale = 1.3_f32;
+        // The terminal's glyphs at their own size: at 1.3 the bitmaps were
+        // stretched and came out soft, the same fault Cmd+P had.
+        let body_scale = SEARCH_BODY_SCALE;
         let scaled_cell_w = cell_w * body_scale;
         let scaled_cell_h = cell_h * body_scale;
         let row_height = scaled_cell_h * 1.6;
 
-        // Title
+        // Title, in the overlay font rasterized at its own size.
         let title = "Search";
-        let title_chars = title.chars().count() as f32;
-        let title_x = (viewport_w - title_chars * cell_w * title_scale) / 2.0;
+        let overlay_cw = self.ctx.atlas.overlay_cell_width;
+        let title_x = ((viewport_w - title.chars().count() as f32 * overlay_cw) / 2.0).max(0.0);
         let mut y = cell_h * 3.0;
-        self.ctx.render_text(
-            vertices,
-            title,
-            title_x,
-            y,
-            viewport_w,
-            title_fg,
-            no_bg,
-            title_scale,
-        );
+        self.ctx.render_overlay_text(vertices, title, title_x, y, viewport_w, title_fg, no_bg, 1.0);
         y += cell_h * title_scale * 1.5;
 
         // Subtitle

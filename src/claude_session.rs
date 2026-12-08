@@ -420,6 +420,98 @@ fn latest_prompt_at(path: &std::path::Path, needle: &str) -> Option<u64> {
         .max()
 }
 
+/// What a launcher puts in the environment of the `claude` it starts to ask that
+/// a restart reopen the conversation through it (`<launcher> --resume <id>`)
+/// rather than with a bare `claude --resume`. A launcher that sets variables the
+/// session depends on needs it: a bare resume comes back without them.
+pub const RESUME_VIA_LAUNCHER_ENV: &str = "KOVA_RESUME_VIA_LAUNCHER=1";
+
+/// Whether the Claude Code process `pid` (holding `session_id`) was started by a
+/// launcher that asked for `RESUME_VIA_LAUNCHER_ENV`. A process's environment
+/// never changes, so each (pid, session) is read once and remembered: the read
+/// copies the whole argument area, too much for every snapshot.
+pub fn resumes_via_launcher(pid: u32, session_id: &str) -> bool {
+    static SEEN: Mutex<Option<HashMap<(u32, String), bool>>> = Mutex::new(None);
+    let key = (pid, session_id.to_string());
+    if let Some(known) = SEEN.lock().as_ref().and_then(|m| m.get(&key).copied()) {
+        return known;
+    }
+    let found = process_environment(pid).is_some_and(|env| env.iter().any(|e| e == RESUME_VIA_LAUNCHER_ENV));
+    let mut seen = SEEN.lock();
+    let map = seen.get_or_insert_with(HashMap::new);
+    // Dead processes leave their entries behind: a few bytes each, cleared
+    // wholesale long before it matters.
+    if map.len() > 1024 {
+        map.clear();
+    }
+    map.insert(key, found);
+    found
+}
+
+/// The environment of `pid`, via `KERN_PROCARGS2`. `None` when it cannot be
+/// read (the process is gone, or belongs to another user).
+fn process_environment(pid: u32) -> Option<Vec<String>> {
+    let mut argmax: libc::c_int = 0;
+    let mut size = std::mem::size_of::<libc::c_int>();
+    let mut mib = [libc::CTL_KERN, libc::KERN_ARGMAX];
+    let rc = unsafe {
+        libc::sysctl(mib.as_mut_ptr(), 2, &mut argmax as *mut _ as *mut libc::c_void, &mut size, std::ptr::null_mut(), 0)
+    };
+    if rc != 0 || argmax <= 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; argmax as usize];
+    let mut len = buf.len();
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as libc::c_int];
+    let rc = unsafe {
+        libc::sysctl(mib.as_mut_ptr(), 3, buf.as_mut_ptr() as *mut libc::c_void, &mut len, std::ptr::null_mut(), 0)
+    };
+    if rc != 0 {
+        return None;
+    }
+    parse_proc_environment(&buf[..len.min(buf.len())])
+}
+
+/// The environment strings of a `KERN_PROCARGS2` buffer: argc (i32), the
+/// executable path, NUL padding, argc argument strings, then the environment,
+/// up to the first empty string.
+fn parse_proc_environment(buf: &[u8]) -> Option<Vec<String>> {
+    let argc_bytes: [u8; 4] = buf.get(..4)?.try_into().ok()?;
+    let argc = i32::from_ne_bytes(argc_bytes).max(0) as usize;
+    let mut rest = &buf[4..];
+    // The executable path, then the NULs that pad it.
+    let end = rest.iter().position(|&b| b == 0)?;
+    rest = &rest[end..];
+    let start = rest.iter().position(|&b| b != 0)?;
+    rest = &rest[start..];
+    let mut strings = rest.split(|&b| b == 0);
+    for _ in 0..argc {
+        strings.next()?;
+    }
+    Some(
+        strings
+            .take_while(|s| !s.is_empty())
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .collect(),
+    )
+}
+
+/// The line that reopens `session_id` through the launcher the pane last ran
+/// (`launcher-cmd --resume <id>`), for a session whose launcher asked for it
+/// (`resumes_via_launcher`). `None` when the last command is not a plain
+/// launcher call or the id is not plain: the caller falls back to the usual line.
+pub fn launcher_resume_command(last_command: Option<&str>, session_id: &str) -> Option<String> {
+    if !is_safe_session_id(session_id) {
+        return None;
+    }
+    let cmd = last_command?.trim();
+    if !is_launcher_invocation(cmd) {
+        return None;
+    }
+    let line = strip_session_flags(cmd).join(" ");
+    is_plain_launcher(&line).then(|| format!("{} --resume {}", line, session_id))
+}
+
 /// The launcher a session with its own config dir was started from, stripped of
 /// its session flags (`deepseek-cc --resume abc` → `deepseek-cc`): what a saved
 /// conversation keeps to be reopened the same way. `None` for a session in the
@@ -602,6 +694,42 @@ pub fn fresh_command(last_command: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_environment_is_read_after_the_arguments() {
+        let mut buf = 2i32.to_ne_bytes().to_vec();
+        buf.extend_from_slice(b"/usr/bin/claude\0\0\0claude\0KOVA_RESUME_VIA_LAUNCHER=1\0HOME=/h\0X=1\0\0junk\0");
+        // argv[1] looks like the variable: it must not be taken for the environment.
+        assert_eq!(parse_proc_environment(&buf).unwrap(), vec!["HOME=/h", "X=1"]);
+        let mut one = 1i32.to_ne_bytes().to_vec();
+        one.extend_from_slice(b"/c\0claude\0KOVA_RESUME_VIA_LAUNCHER=1\0\0");
+        assert_eq!(parse_proc_environment(&one).unwrap(), vec![RESUME_VIA_LAUNCHER_ENV]);
+        assert!(parse_proc_environment(&[1, 0]).is_none());
+    }
+
+    #[test]
+    fn our_own_environment_is_readable() {
+        let env = process_environment(std::process::id()).expect("own environment");
+        assert!(env.iter().any(|e| e.starts_with("PATH=")), "{:?}", env.len());
+        assert!(!resumes_via_launcher(std::process::id(), "self") || std::env::var("KOVA_RESUME_VIA_LAUNCHER").as_deref() == Ok("1"));
+    }
+
+    #[test]
+    fn a_launcher_that_asked_for_it_reopens_the_conversation() {
+        assert_eq!(
+            launcher_resume_command(Some("bot-cli session"), "abc").as_deref(),
+            Some("bot-cli session --resume abc")
+        );
+        // After one restart the pane's last command is the line Kova typed, notice included.
+        assert_eq!(
+            launcher_resume_command(Some("bot-cli session --resume old '[Kova] Kova restarted: x'"), "abc").as_deref(),
+            Some("bot-cli session --resume abc")
+        );
+        for last in [None, Some("claude --model x"), Some("FOO=1 bot-cli"), Some("bot-cli | tee log"), Some("bot-cli $(id)")] {
+            assert_eq!(launcher_resume_command(last, "abc"), None, "{:?}", last);
+        }
+        assert_eq!(launcher_resume_command(Some("bot-cli session"), "abc\nid"), None);
+    }
 
     #[test]
     fn the_latest_prompt_of_a_conversation_is_found_by_its_id() {

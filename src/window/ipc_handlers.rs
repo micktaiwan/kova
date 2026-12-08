@@ -444,7 +444,8 @@ impl KovaView {
             let mut tabs = self.ivars().tabs.borrow_mut();
             let tab = tabs.iter_mut().find(|t| t.pane(pane_id).is_some())?;
             let (created, moved) = match &subject {
-                Some(name) => (super::switcher::file_under_subject(tab, pane_id, name)?, false),
+                // Filing may move the pane next to its box (`file_under_subject`).
+                Some(name) => (super::switcher::file_under_subject(tab, pane_id, name)?, true),
                 None => (false, super::switcher::take_out_of_subject(tab, pane_id).unwrap_or(false)),
             };
             (tab.id, created, moved)
@@ -464,11 +465,12 @@ impl KovaView {
                 return Err(SubjectError::NoSubject);
             }
             let merged = name != new_name && tab.subjects.iter().any(|s| s == new_name);
-            tab.rename_subject(name, new_name);
-            merged
+            let moved = super::switcher::rename_and_gather(tab, name, new_name);
+            (merged, moved)
         };
+        let (merged, moved) = merged;
         log::info!("IPC: renamed subject {} to {} in tab {}", name, new_name, tab_id);
-        self.after_subject_change(false);
+        self.after_subject_change(moved);
         Ok(merged)
     }
 
