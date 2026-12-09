@@ -215,7 +215,9 @@ minutes, the buttons come back. `ui-update-card` always releases the lock and bu
 even when the new card is identical; `ui-update` releases the lock on every card.
 
 `closed` is sent only when the user closes the view (✕ or closing its pane), never for the agent's
-own `ui-close`. When the owner is gone, it goes through late delivery like a click.
+own `ui-close`. Unlike a click, it never reopens a conversation: it reaches a `ui-wait` or an agent
+still running in a pane, otherwise it is dropped. Closing the pane that holds both the agent and its
+docked view used to resume that same conversation in a new tab just to say the view was closed.
 
 ## 7. Grants
 

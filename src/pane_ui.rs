@@ -192,6 +192,14 @@ impl UiEvent {
         UiEvent::Closed { view_id: view_id.to_string(), event: "closed".to_string() }
     }
 
+    /// Whether this event is worth reopening a closed conversation for. A
+    /// click is the user's decision and must reach the agent. `closed` is not:
+    /// closing the pane that held both the agent and its view would otherwise
+    /// reopen that same conversation in a new tab just to say the view closed.
+    pub fn reopens_conversation(&self) -> bool {
+        matches!(self, UiEvent::Click { .. })
+    }
+
     pub fn view_id(&self) -> &str {
         match self {
             UiEvent::Click { view_id, .. } | UiEvent::Closed { view_id, .. } => view_id,
@@ -485,6 +493,7 @@ mod tests {
         let click = UiEvent::Click { view_id: "v1".into(), card_id: "a".into(), action: "edit".into(), text: "shorter\nplease".into(), card_version: 3, blocks: vec![] };
         assert_eq!(typed_line(&click, "Slack drafts", "Reply to Alex", p), "[Kova] UI \"Slack drafts\", card \"Reply to Alex\" (v3): edit: shorter please");
         let bare = UiEvent::Click { view_id: "v1".into(), card_id: "a".into(), action: "post".into(), text: String::new(), card_version: 1, blocks: vec![] };
+        assert!(click.reopens_conversation());
         assert!(typed_line(&bare, "V", "C", p).ends_with("(v1): post"));
         let long = UiEvent::Click { view_id: "v1".into(), card_id: "a".into(), action: "edit".into(), text: "y".repeat(600), card_version: 1, blocks: vec![] };
         let line = typed_line(&long, "V", "C", p);
@@ -496,6 +505,7 @@ mod tests {
     fn events_serialize_as_the_spec_shows() {
         let click = UiEvent::Click { view_id: "v".into(), card_id: "a".into(), action: "ok".into(), text: "".into(), card_version: 2, blocks: vec![] };
         assert_eq!(serde_json::to_value(&click).unwrap(), json!({"view_id": "v", "card_id": "a", "action": "ok", "text": "", "card_version": 2}));
+        assert!(!UiEvent::closed("v").reopens_conversation());
         assert_eq!(serde_json::to_value(UiEvent::closed("v")).unwrap(), json!({"view_id": "v", "event": "closed"}));
         let back: UiEvent = serde_json::from_value(json!({"view_id": "v", "event": "closed"})).unwrap();
         assert_eq!(back, UiEvent::closed("v"));

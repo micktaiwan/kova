@@ -787,13 +787,16 @@ fn reply_ok(reply: &Option<serde_json::Value>) -> bool {
 pub fn deliver_late(store: &AskStore, question: &Question, answer: &Answer, own_socket: &str) {
     let message = late_answer_message(question, answer);
     let id = question.id.clone();
-    deliver_line(&question.id, &question.from, &message, own_socket, &|| store.remove_delivery(&id));
+    deliver_line(&question.id, &question.from, &message, own_socket, true, &|| store.remove_delivery(&id));
 }
 
 /// Type `message` into the asker's conversation (its pane, a sleeping pane
 /// woken, or a resume in a new tab), then call `done` once it is delivered.
 /// Shared by late `kova ask` answers and pane UI events. Blocking.
-pub fn deliver_line(id: &str, asker: &Asker, message: &str, own_socket: &str, done: &dyn Fn()) {
+/// `may_reopen` false: the line only goes to a conversation still running in a
+/// pane; one that is closed (or open outside Kova) is never reopened for it,
+/// and the line is dropped.
+pub fn deliver_line(id: &str, asker: &Asker, message: &str, own_socket: &str, may_reopen: bool, done: &dyn Fn()) {
     let message = message.to_string();
     let target = match wake_sleeping_asker(asker, own_socket) {
         Some(Woken::Ready { socket, pane_id }) => Delivery::Pane { socket, pane_id },
@@ -818,6 +821,11 @@ pub fn deliver_line(id: &str, asker: &Asker, message: &str, own_socket: &str, do
             delivery(asker, holds, live)
         }
     };
+    if !may_reopen && matches!(target, Delivery::Resume { .. } | Delivery::OpenElsewhere { .. }) {
+        log::info!("ask {}: conversation no longer in a pane, not reopened for this line, dropped: {}", id, message);
+        done();
+        return;
+    }
     match target {
         Delivery::Pane { socket, pane_id } => {
             // The text, then Enter on its own: Claude Code takes a pasted

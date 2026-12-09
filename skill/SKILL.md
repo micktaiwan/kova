@@ -520,7 +520,8 @@ There is no `kova ui list`: to find the views already open, read the `list-panes
   `kova ui wait`, it arrives in the conversation as
   `[Kova] UI "<view>", card "<card>" (v<n>): <action>[: <text>]`, followed by one
   `[block <i> "<label>" edited by the user|unchanged: <absolute path> sha256 <hex>]` per `code`
-  block; the user closing the view arrives as `[Kova] UI "<view>" was closed by the user`.
+  block; the user closing the view arrives as `[Kova] UI "<view>" was closed by the user`, only while your
+  conversation still runs in a pane (closing your own pane ends it, nothing is reopened for that).
 - **The user can edit every `code` block of a view's cards**, as on the ask card: the click names a
   file holding each block's final text (`blocks: [{block, label, file, sha256, edited}]`).
   **Whatever you send or act on next is that file, byte for byte, never your own copy**, even when

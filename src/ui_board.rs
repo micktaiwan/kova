@@ -537,7 +537,8 @@ impl UiBoard {
                         let last = pane_ui::last_event_path(&root, s.event.view_id());
                         let line = pane_ui::typed_line(&s.event, &s.view_title, &s.card_title, &last);
                         let id = format!("ui-{}", s.event.view_id());
-                        crate::ask::deliver_line(&id, &s.owner, &line, &own, &|| {
+                        let may_reopen = s.event.reopens_conversation();
+                        crate::ask::deliver_line(&id, &s.owner, &line, &own, may_reopen, &|| {
                             pane_ui::write_last(&root, &s.event);
                             pane_ui::remove_stored(&root, &s);
                         });
