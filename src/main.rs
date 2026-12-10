@@ -251,6 +251,7 @@ fn main() {
         eprintln!("  printf '%s' '{{\"cmd\":\"list-panes\"}}' | nc -U \"$KOVA_SOCKET\"");
         eprintln!("$KOVA_SOCKET is only set inside a Kova pane; from anywhere else the socket is");
         eprintln!("/tmp/kova-<pid of Kova>.sock — `ls /tmp/kova-*.sock` finds it");
+        eprintln!("Reading a pane (\"read-pane\"): a Claude Code pane is a conversation, not its screen; see the kova skill, section \"Read pane N\".");
         std::process::exit(2);
     }
 

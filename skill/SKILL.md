@@ -66,6 +66,11 @@ printf '%s\n' '{"cmd":"list-panes"}' | nc -U "$KOVA_SOCKET"
   `for s in /tmp/kova-*.sock; do p=${s#/tmp/kova-}; kill -0 "${p%.sock}" 2>/dev/null || continue; printf '%s\n' '{"cmd":"list-panes"}' | nc -U "$s" | jq -c '.data[]'; done`.
 - Every answer is `{"ok":true}` (with a `data` payload for the commands that return something) or
   `{"ok":false,"error":"…"}`. Pipe it into `jq`.
+- **Print an answer once (`| jq .`) before indexing it**: a field's shape is not guessable from its
+  name, and a wrong guess dies inside a one-liner with a traceback that names the wrong thing —
+  `list-asks` carries `buttons` as plain strings (not objects with a label inside), `get-pane-content`
+  keys its `data` by `panes`, `actions` is the raw list the asker gave. Two passes cost less than a
+  traceback: the shape, then the filter over it.
 - Fields are validated strictly: a field a command does not accept fails the request
   (`unknown field "x" for command "y"`) instead of being ignored.
 - The socket reads **one JSON command per line** and answers one line per command. Build JSON with
@@ -438,7 +443,9 @@ action, or `action: text` when the user typed something.
   Outside a Kova pane the client finds Kova.app's socket on its own; from a pane of a library host
   (an app embedding Kova), it falls back to Kova.app too.
 - Pending questions can also be listed and answered over the socket, for a remote client:
-  `{"cmd":"list-asks"}` returns `data.asks` (each question with its `buttons`), and
+  `{"cmd":"list-asks"}` returns `data.asks` (each question whole, plus `card_version` and
+  `buttons`, the button labels the card shows — a list of **strings**, not objects, while the
+  question's own `actions` stays the asker's raw list), and
   `{"cmd":"answer-ask","id":"<uuid>","action":"OK","text":"…"}` answers exactly like a click. **A
   session never answers in the user's place**: these two are for the user's other devices, not for
   an agent.
