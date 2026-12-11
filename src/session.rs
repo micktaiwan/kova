@@ -127,6 +127,9 @@ pub struct SavedPane {
     /// A UI pane: no shell, its view covers it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ui_pane: bool,
+    /// When the pane was created (`Pane::created_at`), in Unix seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<u64>,
 }
 
 /// Uids already given out in this process: a session file holding the same
@@ -260,6 +263,7 @@ pub fn saved_pane(p: &Pane) -> SavedPane {
         uid: Some(p.ensure_uid()),
         ui_view: p.ui_view.borrow().clone(),
         ui_pane: p.ui_pane.get(),
+        created_at: Some(p.created_at.get()),
     }
 }
 
@@ -840,6 +844,10 @@ fn restore_flat_column(saved: &SavedFlatColumn, cols: u16, rows: u16, config: &C
         pane.custom_title = sp.custom_title.clone();
         pane.minimized = sp.minimized;
         pane.subject = sp.subject.clone();
+        // A session written before creation dates keeps the restore time.
+        if let Some(t) = sp.created_at {
+            pane.created_at.set(t);
+        }
         panes.push(pane);
         ids.push(id);
     }
@@ -1296,6 +1304,7 @@ mod tests {
             uid: None,
             ui_view: None,
             ui_pane: false,
+            created_at: None,
         }
     }
 
@@ -1346,6 +1355,17 @@ mod tests {
         let keys: Vec<&String> = json.as_object().unwrap().keys().collect();
         assert!(!keys.contains(&&"title".to_string()), "unexpected keys: {keys:?}");
         assert!(!keys.contains(&&"claude_session".to_string()), "unexpected keys: {keys:?}");
+    }
+
+    #[test]
+    fn creation_date_survives_a_save_and_old_files_load_without_it() {
+        let old: SavedPane = serde_json::from_str(r#"{"cwd":"/a"}"#).expect("a pane saved before dates must parse");
+        assert_eq!(old.created_at, None);
+        assert!(serde_json::to_value(pane("/a")).unwrap().get("created_at").is_none());
+        let mut dated = pane("/a");
+        dated.created_at = Some(1_765_000_000);
+        let back: SavedPane = serde_json::from_value(serde_json::to_value(&dated).unwrap()).unwrap();
+        assert_eq!(back.created_at, Some(1_765_000_000));
     }
 
     #[test]

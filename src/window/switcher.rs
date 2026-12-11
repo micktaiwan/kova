@@ -701,6 +701,9 @@ pub(super) enum SwitcherView {
     /// working or waiting on shells it started, or a program in the
     /// foreground of a pane with no agent (`Surface::is_at_work`).
     Working,
+    /// Every pane in one list, newest first (`r`), each row starting with how
+    /// long ago it was created (`Pane::created_at`).
+    Recent,
 }
 
 /// `b` and `m` each flip between their own list and the open panes; from the
@@ -717,7 +720,21 @@ pub(super) fn view_for_key(unmodified: Option<&str>) -> Option<SwitcherView> {
         "b" => Some(SwitcherView::Bookmarks),
         "m" => Some(SwitcherView::Memory),
         "w" => Some(SwitcherView::Working),
+        "r" => Some(SwitcherView::Recent),
         _ => None,
+    }
+}
+
+/// How long ago a pane was created, the way the newest-first list shows it:
+/// "now", "12m ago", "3h ago", "5d ago". A date in the future (clock moved
+/// back) reads as "now".
+pub(super) fn format_age(created_at: u64, now: u64) -> String {
+    let secs = now.saturating_sub(created_at);
+    match secs {
+        0..=59 => "now".to_string(),
+        60..=3599 => format!("{}m ago", secs / 60),
+        3600..=86399 => format!("{}h ago", secs / 3600),
+        _ => format!("{}d ago", secs / 86400),
     }
 }
 
@@ -732,9 +749,9 @@ pub(super) fn format_memory(bytes: u64) -> String {
     }
 }
 
-/// The memory list: pane rows, biggest first, one group each so the column
-/// packing spreads them over the columns in reading order. Ties keep the tab
-/// order they came in.
+/// The memory and newest-first lists: pane rows, biggest key first (bytes, or
+/// creation time), one group each so the column packing spreads them over the
+/// columns in reading order. Ties keep the tab order they came in.
 pub(super) fn memory_groups(mut panes: Vec<(u64, SwitcherRow)>) -> Vec<Vec<SwitcherRow>> {
     panes.sort_by(|a, b| b.0.cmp(&a.0));
     panes.into_iter().map(|(_, row)| vec![row]).collect()
@@ -1279,7 +1296,12 @@ impl KovaView {
     pub(super) fn open_pane_switcher(&self, filtered: bool, view: SwitcherView) {
         let show_bookmarks = view == SwitcherView::Bookmarks;
         let memory_view = !filtered && view == SwitcherView::Memory;
+        let recent_view = !filtered && view == SwitcherView::Recent;
+        // The flat lists (memory, newest first): every pane in one list, keyed
+        // by what it is sorted on.
+        let flat_view = memory_view || recent_view;
         let mut memory_rows: Vec<(u64, SwitcherRow)> = Vec::new();
+        let now = crate::ask::now_secs();
         // Read once, up front: the same list marks the open panes below and
         // fills the bookmark groups at the end.
         let saved = crate::bookmarks::load();
@@ -1341,10 +1363,14 @@ impl KovaView {
                     // Probed only for the memory list: a process-tree walk per
                     // pane is not worth paying on every Cmd+P.
                     let memory = memory_view.then(|| pane.pty.tree_resident_bytes());
-                    if let Some(bytes) = memory {
+                    let created_at = recent_view.then(|| pane.created_at.get());
+                    let prefix = memory
+                        .map(format_memory)
+                        .or_else(|| created_at.map(|t| format_age(t, now)));
+                    if let Some(prefix) = prefix {
                         process = Some(match process {
-                            Some(p) => format!("{}  {}", format_memory(bytes), p),
-                            None => format_memory(bytes),
+                            Some(p) => format!("{}  {}", prefix, p),
+                            None => prefix,
                         });
                     }
                     let session = pane.agent_session_id();
@@ -1392,8 +1418,8 @@ impl KovaView {
                         subject: None,
                         last_in_subject: false,
                     };
-                    match memory {
-                        Some(bytes) => memory_rows.push((bytes, row)),
+                    match memory.or(created_at) {
+                        Some(key) => memory_rows.push((key, row)),
                         None => {
                             pane_rows.push(row);
                             pane_subjects.push(pane.subject.clone());
@@ -1421,7 +1447,7 @@ impl KovaView {
         // Only on the full list: the attention-only one answers "what is asking
         // for something", and a bookmark never asks for anything. Neither does
         // an anchor — same reason it is left out of the filtered list.
-        if memory_view {
+        if flat_view {
             groups = memory_groups(memory_rows);
         } else if !filtered && view != SwitcherView::Working {
             let tabs = if show_bookmarks { Vec::new() } else { groups };
@@ -1480,11 +1506,11 @@ impl KovaView {
         columns.push(cur);
 
         // Land on the currently-focused pane; otherwise the first pane row.
-        // The memory list starts at its top: the biggest pane is what it is
-        // opened for.
+        // The memory and newest-first lists start at their top: the biggest
+        // or newest pane is what they are opened for.
         let mut selected_col = 0usize;
         let mut selected_row = 0usize;
-        let mut found = memory_view;
+        let mut found = flat_view;
         'outer: for (c, col) in columns.iter().enumerate() {
             for (r, row) in col.iter().enumerate() {
                 if matches!(row, SwitcherRow::Pane { is_current: true, .. }) {
@@ -3100,6 +3126,55 @@ mod tests {
         assert_eq!(format_memory(1023 * 1024 * 1024), "1023 MB");
         assert_eq!(format_memory(1024 * 1024 * 1024), "1.0 GB");
         assert_eq!(format_memory((13.8 * 1024.0 * 1024.0 * 1024.0) as u64), "13.8 GB");
+    }
+
+    #[test]
+    fn creation_age_reads_in_the_largest_whole_unit() {
+        let now = 1_000_000;
+        assert_eq!(format_age(now, now), "now");
+        assert_eq!(format_age(now - 59, now), "now");
+        assert_eq!(format_age(now - 60, now), "1m ago");
+        assert_eq!(format_age(now - 3599, now), "59m ago");
+        assert_eq!(format_age(now - 3600, now), "1h ago");
+        assert_eq!(format_age(now - 86399, now), "23h ago");
+        assert_eq!(format_age(now - 86400 * 5, now), "5d ago");
+        assert_eq!(format_age(now + 30, now), "now", "a clock moved back is not a negative age");
+    }
+
+    #[test]
+    fn r_opens_the_newest_first_list_and_puts_the_newest_on_top() {
+        use SwitcherView::*;
+        assert_eq!(view_for_key(Some("r")), Some(Recent));
+        assert_eq!(view_for_key(Some("R")), Some(Recent));
+        assert_eq!(toggled_view(Recent, Recent), Panes);
+        assert_eq!(toggled_view(Memory, Recent), Recent);
+        let row = |id: PaneId| SwitcherRow::Pane {
+            pane_id: id,
+            title: String::new(),
+            is_current: false,
+            has_bell: false,
+            has_completion: false,
+            minimized: false,
+            working: false,
+            background: false,
+            process: None,
+            bookmarked: false,
+            anchored: false,
+            raf_todo: None,
+            raf_idea: None,
+            subject: None,
+            last_in_subject: false,
+        };
+        let groups = memory_groups(vec![(100, row(1)), (300, row(2)), (200, row(3))]);
+        let order: Vec<PaneId> = groups
+            .iter()
+            .flatten()
+            .map(|r| match r {
+                SwitcherRow::Pane { pane_id, .. } => *pane_id,
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(order, [2, 3, 1]);
     }
 
     #[test]

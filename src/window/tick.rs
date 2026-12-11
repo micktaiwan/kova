@@ -470,6 +470,7 @@ impl KovaView {
             filtered: state.filtered,
             show_bookmarks: state.view == super::switcher::SwitcherView::Bookmarks,
             show_working: !state.filtered && state.view == super::switcher::SwitcherView::Working,
+            show_recent: !state.filtered && state.view == super::switcher::SwitcherView::Recent,
             memory_total: state.memory_total.map(|(bytes, panes)| (super::switcher::format_memory(bytes), panes)),
             pane_number: (!state.pane_number.is_empty()).then(|| (state.pane_number.as_str(), state.pane_number_exists)),
         });

@@ -134,6 +134,7 @@ mod tests {
             uid: None,
             ui_view: None,
             ui_pane: false,
+            created_at: None,
         }
     }
 

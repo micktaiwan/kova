@@ -422,6 +422,9 @@ pub struct PaneSwitcherRenderData<'a> {
     /// The working list is up (`w`): only the panes where something runs.
     /// Changes the title and the hint line, for the same reason.
     pub show_working: bool,
+    /// The newest-first list is up (`r`): every pane, latest created on top.
+    /// Changes the title and the hint line, for the same reason.
+    pub show_recent: bool,
     /// The memory list is up (`m`): every pane, biggest first. Carries what
     /// they hold together ("13.8 GB") and how many there are, for the title.
     pub memory_total: Option<(String, usize)>,
@@ -977,7 +980,7 @@ pub(super) fn overlay_fingerprint(
     }
     if let Some(ps) = pane_switcher {
         7u8.hash(&mut h);
-        (ps.selected_col, ps.selected_row, ps.filtered, ps.show_bookmarks, ps.show_working, &ps.memory_total, ps.pane_number).hash(&mut h);
+        (ps.selected_col, ps.selected_row, ps.filtered, ps.show_bookmarks, ps.show_working, ps.show_recent, &ps.memory_total, ps.pane_number).hash(&mut h);
         for c in ps.columns {
             c.scroll.hash(&mut h);
             for r in c.rows {
@@ -3389,6 +3392,14 @@ impl Renderer {
                 0 => "Nothing Working".to_string(),
                 n => format!("Working Panes  —  {}", n),
             }
+        } else if data.show_recent {
+            let panes = data
+                .columns
+                .iter()
+                .flat_map(|c| c.rows.iter())
+                .filter(|r| !r.is_header)
+                .count();
+            format!("Newest Panes  —  {}", panes)
         } else if let Some((total, panes)) = &data.memory_total {
             format!("Memory  —  {} in {} panes", total, panes)
         } else if data.show_bookmarks {
@@ -3437,6 +3448,18 @@ impl Renderer {
                 ("\u{23ce}", "Focus"),
                 ("w", "All panes"),
                 ("m", "Memory"),
+                ("r", "Newest"),
+                ("b", "Bookmarks"),
+                ("esc", "Cancel"),
+            ]
+        } else if data.show_recent {
+            &[
+                ("\u{2191}\u{2193}\u{2190}\u{2192}", "Navigate"),
+                ("\u{23ce}", "Focus"),
+                ("p", "Pause/resume"),
+                ("r", "Open panes"),
+                ("m", "Memory"),
+                ("w", "Working"),
                 ("b", "Bookmarks"),
                 ("esc", "Cancel"),
             ]
@@ -3446,6 +3469,7 @@ impl Renderer {
                 ("\u{23ce}", "Focus"),
                 ("p", "Pause/resume"),
                 ("m", "Open panes"),
+                ("r", "Newest"),
                 ("b", "Bookmarks"),
                 ("w", "Working"),
                 ("esc", "Cancel"),
@@ -3476,6 +3500,7 @@ impl Renderer {
                 ("b", "Bookmarks"),
                 ("m", "Memory"),
                 ("w", "Working"),
+                ("r", "Newest"),
                 ("\u{2318}B", "Bookmark"),
                 ("\u{2318}\u{21e7}A", "Anchor"),
                 ("u", "Unread only"),

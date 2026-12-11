@@ -581,6 +581,9 @@ impl KovaView {
         }
         pane.custom_title = entry.saved.custom_title.clone();
         pane.subject = entry.saved.subject.clone();
+        if let Some(t) = entry.saved.created_at {
+            pane.created_at.set(t);
+        }
         if run {
             pane.run_pending_command();
         }

@@ -1941,6 +1941,10 @@ pub struct Pane {
     /// Stable identity across relaunches (pane ids change): links a UI pane
     /// to the pane that opened it. Given at the first save without one.
     pub uid: std::cell::RefCell<String>,
+    /// When the pane was created, in Unix seconds. Saved with the session, so
+    /// a restored pane keeps its first date and the newest-first list in Cmd+P
+    /// (`r`) is not reshuffled by a relaunch, which renumbers the panes.
+    pub created_at: Cell<u64>,
 }
 
 /// Which edge of its pane a docked UI view takes.
@@ -2092,6 +2096,7 @@ impl Pane {
             ui_view_version: Cell::new(0),
             ui_pane: Cell::new(false),
             uid: std::cell::RefCell::new(String::new()),
+            created_at: Cell::new(crate::ask::now_secs()),
         }
     }
 
