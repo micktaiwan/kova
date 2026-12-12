@@ -1100,6 +1100,19 @@ fn hint_line_width(hints: &[(&str, &str)]) -> usize {
     total.saturating_sub(2)
 }
 
+/// The switcher's hints laid out on at most two lines: one when they fit in
+/// `max_chars`, otherwise two, cut where the wider line is narrowest. The
+/// full list's hints outgrew any window width on one line.
+fn hint_lines<'h>(hints: &'h [(&'h str, &'h str)], max_chars: usize) -> Vec<&'h [(&'h str, &'h str)]> {
+    if hints.len() < 2 || hint_line_width(hints) <= max_chars {
+        return vec![hints];
+    }
+    let cut = (1..hints.len())
+        .min_by_key(|&i| hint_line_width(&hints[..i]).max(hint_line_width(&hints[i..])))
+        .unwrap_or(1);
+    vec![&hints[..cut], &hints[cut..]]
+}
+
 impl Renderer {
     pub fn new(
         device: &ProtocolObject<dyn MTLDevice>,
@@ -3294,8 +3307,9 @@ impl Renderer {
     /// `build_pane_switcher_overlay_vertices` / `build_recent_projects_overlay_vertices`.
     pub fn overlay_list_geometry(&self, viewport_h: f32) -> OverlayListGeometry {
         let cell_h = self.ctx.atlas.cell_height;
-        // title at y=3·cell_h, +title_scale(1.8)·2 lines, +the hint line and its gap.
-        let content_top = cell_h * (3.0 + 1.8 * 2.0 + 1.3 * 2.0);
+        // title at y=3·cell_h, +title_scale(1.8)·2 lines, +two hint lines and
+        // their gap.
+        let content_top = cell_h * (3.0 + 1.8 * 2.0 + 1.3 * 3.0);
         // Rows sized for the terminal's own glyphs (the list draws them at 1.0).
         let row_height = cell_h * 1.7;
         let content_bottom = viewport_h - cell_h * 2.0;
@@ -3507,19 +3521,24 @@ impl Renderer {
                 ("esc", "Cancel"),
             ]
         };
-        let sub_chars = hint_line_width(hints) as f32;
-        // Clamped: this hint line grew with each key added to the overlay, and a
-        // centred line wider than the window would start off its left edge.
-        let mut sub_x = ((viewport_w - sub_chars * scaled_cell_w) / 2.0).max(0.0);
-        for (key, what) in hints {
-            self.ctx.render_text(
-                vertices, key, sub_x, y, viewport_w, key_fg, no_bg, body_scale,
-            );
-            sub_x += (key.chars().count() + 1) as f32 * scaled_cell_w;
-            self.ctx.render_text(
-                vertices, what, sub_x, y, viewport_w, dim_fg, no_bg, body_scale,
-            );
-            sub_x += (what.chars().count() + 2) as f32 * scaled_cell_w;
+        // Two lines when one does not fit: the full list's hints ran off both
+        // edges of the window. Each line is centred on its own, and still
+        // clamped so a line wider than the window starts at its left edge.
+        let max_chars = (viewport_w / scaled_cell_w).floor().max(0.0) as usize;
+        for (li, line) in hint_lines(hints, max_chars).into_iter().enumerate() {
+            let line_y = y + li as f32 * cell_h * 1.3;
+            let sub_chars = hint_line_width(line) as f32;
+            let mut sub_x = ((viewport_w - sub_chars * scaled_cell_w) / 2.0).max(0.0);
+            for (key, what) in line {
+                self.ctx.render_text(
+                    vertices, key, sub_x, line_y, viewport_w, key_fg, no_bg, body_scale,
+                );
+                sub_x += (key.chars().count() + 1) as f32 * scaled_cell_w;
+                self.ctx.render_text(
+                    vertices, what, sub_x, line_y, viewport_w, dim_fg, no_bg, body_scale,
+                );
+                sub_x += (what.chars().count() + 2) as f32 * scaled_cell_w;
+            }
         }
 
         let geom = self.overlay_list_geometry(viewport_h);
@@ -5232,6 +5251,18 @@ mod tests {
             19
         );
         assert_eq!(super::hint_line_width(&[]), 0);
+    }
+
+    #[test]
+    fn hints_that_do_not_fit_split_into_two_balanced_lines() {
+        let hints = [("a", "Alpha"), ("b", "Beta"), ("c", "Gamma"), ("d", "Delta")];
+        let total = super::hint_line_width(&hints);
+        assert_eq!(super::hint_lines(&hints, total).len(), 1, "a line that fits stays one");
+        let lines = super::hint_lines(&hints, total - 1);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].len() + lines[1].len(), hints.len(), "no hint is dropped");
+        assert_eq!(lines[0].len(), 2, "cut in the middle: both halves are about as wide");
+        assert_eq!(super::hint_lines(&hints, 3).len(), 2, "never more than two lines");
     }
     use super::*;
 
