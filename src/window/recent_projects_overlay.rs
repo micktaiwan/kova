@@ -25,7 +25,7 @@ pub(super) struct RecentProjectsState {
 
 impl RecentProjectsState {
     fn new(items: Vec<RecentProjectItem>) -> Self {
-        let visible = (0..items.len()).collect();
+        let visible = matching_indices(&items, "");
         Self { items, query: String::new(), cursor: 0, visible, selected: 0, scroll: 0 }
     }
 
@@ -51,12 +51,16 @@ impl RecentProjectsState {
     }
 }
 
-/// Rows whose name or path contains every word of `query`, case-insensitive.
-/// An empty query keeps everything.
+/// Show the most recent matching tab per directory. Filter first so an
+/// older tab in the same directory can still be found by name.
 fn matching_indices(items: &[RecentProjectItem], query: &str) -> Vec<usize> {
     let terms: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    let mut seen = std::collections::HashSet::with_capacity(items.len());
     items.iter().enumerate()
         .filter(|(_, item)| {
+            if terms.is_empty() {
+                return true;
+            }
             let haystack = format!(
                 "{} {}",
                 item.render.title.as_deref().unwrap_or(""),
@@ -64,6 +68,7 @@ fn matching_indices(items: &[RecentProjectItem], query: &str) -> Vec<usize> {
             ).to_lowercase();
             terms.iter().all(|t| haystack.contains(t.as_str()))
         })
+        .filter(|(_, item)| seen.insert(std::path::Path::new(&item.entry.path)))
         .map(|(i, _)| i)
         .collect()
 }
@@ -308,19 +313,39 @@ mod tests {
         assert_eq!(items[1].entry.path, "/kova-no-such-directory");
     }
 
+    fn entry(title: Option<&str>, path: &str) -> crate::recent_projects::RecentProject {
+        let mut tab = saved_tab_with_panes(1);
+        tab.custom_title = title.map(String::from);
+        crate::recent_projects::RecentProject { path: path.into(), last_opened: 0, tab }
+    }
+
+    #[test]
+    fn the_list_shows_the_first_matching_tab_per_path() {
+        let mut state = RecentProjectsState::new(build_items(vec![
+            entry(None, "/projects/app"),
+            entry(Some("Docs"), "/projects/docs"),
+            entry(Some("Server"), "/projects/app"),
+            entry(Some("Client"), "/projects/app"),
+        ]));
+        assert_eq!(state.visible, [0, 1]);
+        state.insert_at_cursor("projects/app");
+        assert_eq!(state.visible, [0]);
+        state.insert_at_cursor(" client");
+        assert_eq!(state.visible, [3]);
+        assert_eq!(state.selected_item().unwrap().entry.title(), Some("Client"));
+        state.query.clear();
+        state.refilter();
+        assert_eq!(state.visible, [0, 1]);
+    }
+
     #[test]
     fn the_filter_keeps_rows_matching_every_word_in_name_or_path() {
-        let entry = |title: Option<&str>, path: &str| {
-            let mut tab = saved_tab_with_panes(1);
-            tab.custom_title = title.map(String::from);
-            crate::recent_projects::RecentProject { path: path.into(), last_opened: 0, tab }
-        };
         let items = build_items(vec![
             entry(Some("Kova"), "/Users/me/projects/perso/kova"),
             entry(None, "/Users/me/projects/acme/app"),
             entry(Some("Notes"), "/tmp"),
         ]);
-        assert_eq!(matching_indices(&items, ""), vec![0, 1, 2], "an empty filter keeps everything");
+        assert_eq!(matching_indices(&items, ""), vec![0, 1, 2], "one row per directory");
         assert_eq!(matching_indices(&items, "KOVA"), vec![0], "case-insensitive");
         assert_eq!(matching_indices(&items, "acme"), vec![1], "matches the path of an unnamed tab");
         assert_eq!(matching_indices(&items, "notes tmp"), vec![2], "name and path words combine");

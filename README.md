@@ -151,7 +151,7 @@ focus_border_color = [0.4, 0.6, 1.0]
 | Cmd+A | Go to the first anchor |
 | Cmd+J | Jump to the next unread pane |
 | Cmd+Shift+Option+Left/Right | Walk the panes you visited, back and forward |
-| Cmd+O | Reopen a closed tab (type to filter by name or path) |
+| Cmd+O | Reopen a closed tab. Filter by name or path to see the most recent match per directory. |
 | Cmd+Shift+W | Close tab |
 | Cmd+Shift+C | Copy selection (raw) |
 | Cmd+C | Copy selection |
