@@ -48,6 +48,8 @@ pub fn pane_json(
     json["auto_paused"] = serde_json::json!(pane.is_auto_paused());
     // A UI pane (`docs/pane-ui-spec.md` § 3.2) holds a native view, no terminal.
     json["kind"] = serde_json::json!(if pane.ui_pane.get() { "ui" } else { "terminal" });
+    // Unix seconds the pane was opened, kept across restarts (the Cmd+P recent view sorts on it).
+    json["created_at"] = serde_json::json!(pane.created_at.get());
     if let Some(view) = pane.ui_view.borrow().as_ref() {
         json["ui_view_id"] = serde_json::json!(view.view_id);
     }
@@ -1082,7 +1084,7 @@ mod tests {
         assert_eq!(keys, [
             "agent", "agent_session_id", "agent_session_name", "auto_paused", "awaiting", "awaiting_seen",
             "awaiting_since", "background_work", "child_processes", "claude_config_dir", "claude_session_id", "claude_session_name",
-            "cwd", "dormant_session_id", "focused", "id", "is_idle", "kind", "minimized", "paused", "peer_name", "pid", "subject", "tab",
+            "created_at", "cwd", "dormant_session_id", "focused", "id", "is_idle", "kind", "minimized", "paused", "peer_name", "pid", "subject", "tab",
             "title", "window", "working",
         ]);
         assert_eq!(v["subject"], serde_json::Value::Null, "a pane in no subject");
@@ -1096,6 +1098,7 @@ mod tests {
         assert_eq!(v["awaiting"], true);
         assert_eq!(v["awaiting_seen"], false);
         assert!(v["awaiting_since"].is_u64());
+        assert!(v["created_at"].as_u64().unwrap() > 0);
         assert_eq!(v["working"], false);
         assert_eq!(v["minimized"], false);
         assert!(v["agent"].is_null(), "a bare shell has no agent");

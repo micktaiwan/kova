@@ -147,6 +147,7 @@ Response: `{ "data": [ { ... }, ... ] }` where each entry has:
   "peer_name": "subscribe on the Kova side",
   "dormant_session_id": null,
   "subject": "auth",
+  "created_at": 1797235200,
   "paused": false,
   "auto_paused": false
 }
@@ -184,7 +185,7 @@ The pane switcher, open-pane search results, IPC `title`, and automatic tab titl
 
 `background_work` is `true` when the pane's agent rests at its prompt while shells it started keep running (Claude Code's session registry says `status: "shell"`). Such a pane is not `working`, but quitting Kova would kill that work; the global status bar's `✳N` counts both, and the working list (Cmd+Shift+H) shows both.
 
-`awaiting` is `true` when the app in the pane has declared, over `set-pane-status`, that it is waiting for the user — and nothing Kova observed since contradicts it. `awaiting_since` is the epoch second at which the wait started (`null` when not waiting), so a client can show how long a session has been unanswered. Unlike `working`, this is *pushed*, not guessed: `working` is inferred from the terminal title, while `awaiting` is a claim the running app makes about itself. See `set-pane-status` for how it is set and, more importantly, for the ways Kova retracts it on its own.
+`awaiting` is `true` when the app in the pane has declared, over `set-pane-status`, that it is waiting for the user — and nothing Kova observed since contradicts it. `awaiting_since` is the epoch second at which the wait started (`null` when not waiting), so a client can show how long a session has been unanswered. `created_at` is the epoch second the pane was opened, kept across Kova restarts; the Cmd+P recent view sorts on it. Unlike `working`, this is *pushed*, not guessed: `working` is inferred from the terminal title, while `awaiting` is a claim the running app makes about itself. See `set-pane-status` for how it is set and, more importantly, for the ways Kova retracts it on its own.
 
 `paused` is `true` for a pane the user paused with `p` in `Cmd+P`: Kova hung up its agent (SIGHUP to the foreground job, SIGKILL after 2 s, the shell stays) and keeps the conversation in `dormant_session_id`, the pane keeping the name it had. Unlike a pane asleep since a relaunch, it is not woken by being shown, and it stays paused across a relaunch or a Cmd+O reopen; `p` again resumes it, and so do `wake-pane` and a late `ask` answer. `send-keys` ends the pause the same way it cancels a sleep, and so does an agent the user starts in it by hand. `auto_paused` is `true` when Kova paused it on its own (`auto-pause`): focusing that pane resumes it. Kova.app only, like `subject`.
 
