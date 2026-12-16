@@ -912,27 +912,7 @@ impl KovaView {
                 self.scroll_to_reveal_pane(tab, new_focus, full.width);
 
                 // Create a new tab from the extracted pane
-                let new_tab = Tab {
-                    id: alloc_tab_id(),
-                    columns: vec![crate::pane::Column::new(extracted)],
-                    column_weights: vec![1.0],
-                    custom_weights: vec![false],
-                    focused_pane: focused_id,
-                    custom_title: None,
-                    color: None,
-                    has_bell: false,
-                    has_completion: false,
-                    has_running: false,
-                    fg_running_cache: false,
-                    minimized_stack: Vec::new(),
-                    scroll_offset_x: 0.0,
-                    virtual_width_override: 0.0,
-                    geometry_scale: self.backing_scale(),
-                    cell_h: std::cell::Cell::new(0.0),
-                    dock_geometry: std::cell::Cell::new(crate::pane::DockGeometry::default()),
-                    subjects: Vec::new(),
-                    subject_colors: std::collections::HashMap::new(),
-                };
+                let new_tab = Tab::from_pane(extracted, self.backing_scale());
 
                 // Resize the source tab's remaining panes while it's still active
                 drop(tabs);

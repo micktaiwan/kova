@@ -126,7 +126,7 @@ Response: `{ "data": [ { ... }, ... ] }` where each entry has:
 
 ```json
 {
-  "id": 42, "window": 0, "tab": 3,
+  "id": 42, "window": 0, "tab": 3, "tab_id": 7,
   "cwd": "/path", "title": "...",
   "focused": true,
   "pid": 12345,
@@ -152,6 +152,8 @@ Response: `{ "data": [ { ... }, ... ] }` where each entry has:
   "auto_paused": false
 }
 ```
+
+`tab` is the tab's position in its window's tab bar, which shifts when another tab opens or closes; `tab_id` is the tab's id (the `id` of `list-tabs`), which does not. Note a pane's `tab_id` before moving it and `move-pane` sends it back there. Like pane ids, tab ids are numbered afresh on a Kova relaunch.
 
 `is_idle` means the shell has no child process — useful to check whether a pane is "free to receive a new command".
 
@@ -807,6 +809,34 @@ Response: `{ "ok": true }`.
 
 ---
 
+### `move-pane` — move panes to another tab, or gather them in a new one
+
+```json
+{ "cmd": "move-pane", "pane_id": 42, "tab_id": 4 }
+{ "cmd": "move-pane", "pane_ids": [42, 43, 51], "new_tab": true, "title": "SOC2" }
+```
+
+Carries the panes, in the order given, to the end of the destination tab, one full-height column each. `pane_id` and `pane_ids` can both be given (they add up; a repeated id counts once). The destination is either `tab_id` (an existing tab, from `list-tabs` or a pane's `tab_id`) or `"new_tab": true`, optionally with `title`; the new tab is inserted right after the tab on screen. `title` without `new_tab` is refused: `set-tab-title` renames an existing tab.
+
+What does not change: the tab on screen stays on screen (a new tab is **not** shown), and the focused pane keeps the keyboard, unless it is one of the panes leaving, in which case its tab focuses another of its own panes. Each pane keeps its process, its Claude session, its custom title and its minimized state; it leaves its subject behind, like any pane changing tab.
+
+A source tab whose every pane leaves closes; its id and title come back in `closed_tabs`. If that tab is the one on screen, the whole move is refused (use `merge-tab`). All panes and the destination must be in one window. Every check runs before anything moves: an error means nothing moved. A pane already in the destination is no error, it is listed in `unchanged`.
+
+Response:
+
+```json
+{ "ok": true, "data": {
+  "tab_id": 12,
+  "moved": [ { "pane_id": 42, "from_tab_id": 3 }, { "pane_id": 43, "from_tab_id": 5 } ],
+  "unchanged": [],
+  "closed_tabs": [ { "tab_id": 5, "title": "api" } ]
+} }
+```
+
+`from_tab_id` is what sends a pane back: `{"cmd":"move-pane","pane_id":42,"tab_id":3}`.
+
+---
+
 ### `merge-window` — merge a whole window into another
 
 ```json
@@ -947,7 +977,7 @@ Response: `{ "ok": true, "data": { "color": 4 } }`. Errors as in `rename-subject
 { "cmd": "dispatch-action", "action": "next-tab", "pane_id": 42 }
 ```
 
-Runs the exact same handler as the corresponding keyboard shortcut — this is the generic bridge that makes **every** keybinding scriptable, so Kova can be fully driven from Claude Code / shell. The typed commands above (`split`, `resize-pane`, `swap-pane`, `merge-tab`, `merge-window`, `rename-pane`, `close-tab`, `close-pane`) remain the preferred path when you want to address a specific pane/tab/window by ID; `dispatch-action` covers everything else and acts on the *focused* pane / active tab.
+Runs the exact same handler as the corresponding keyboard shortcut — this is the generic bridge that makes **every** keybinding scriptable, so Kova can be fully driven from Claude Code / shell. The typed commands above (`split`, `resize-pane`, `swap-pane`, `move-pane`, `merge-tab`, `merge-window`, `rename-pane`, `close-tab`, `close-pane`) remain the preferred path when you want to address a specific pane/tab/window by ID; `dispatch-action` covers everything else and acts on the *focused* pane / active tab.
 
 | Field | Default | Meaning |
 |---|---|---|

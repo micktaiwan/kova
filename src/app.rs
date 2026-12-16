@@ -874,6 +874,7 @@ fn handle_ipc_command_sync(
         IpcCommand::MergeTab { source_tab_id, target_tab_id } => {
             handle_ipc_merge_tab(windows, source_tab_id, target_tab_id)
         }
+        IpcCommand::MovePanes { pane_ids, target } => handle_ipc_move_panes(windows, &pane_ids, &target),
         IpcCommand::SwapPane { pane_id_a, pane_id_b } => {
             handle_ipc_swap_pane(windows, pane_id_a, pane_id_b)
         }
@@ -1113,6 +1114,42 @@ fn handle_ipc_merge_tab(
     }
 
     IpcResponse::Error { message: format!("source tab {} not found", source_tab_id) }
+}
+
+/// IPC: move panes to a tab, see `KovaView::ipc_move_panes`.
+fn handle_ipc_move_panes(
+    windows: &RefCell<Vec<Retained<NSWindow>>>,
+    pane_ids: &[u32],
+    target: &crate::window::MoveTarget,
+) -> crate::ipc::IpcResponse {
+    use crate::ipc::IpcResponse;
+    use crate::window::MoveError;
+
+    let wins = windows.borrow();
+    for win in wins.iter() {
+        let Some(view) = kova_view(win) else { continue };
+        match view.ipc_move_panes(pane_ids, target) {
+            Ok(report) => {
+                let moved: Vec<serde_json::Value> = report.moved.iter()
+                    .map(|(pane_id, from)| serde_json::json!({"pane_id": pane_id, "from_tab_id": from}))
+                    .collect();
+                let closed: Vec<serde_json::Value> = report.closed_tabs.iter()
+                    .map(|(id, title)| serde_json::json!({"tab_id": id, "title": title}))
+                    .collect();
+                return IpcResponse::Ok {
+                    data: Some(serde_json::json!({
+                        "tab_id": report.tab_id,
+                        "moved": moved,
+                        "unchanged": report.unchanged,
+                        "closed_tabs": closed,
+                    })),
+                };
+            }
+            Err(MoveError::NotHere) => continue,
+            Err(MoveError::Refused(message)) => return IpcResponse::Error { message },
+        }
+    }
+    IpcResponse::Error { message: format!("pane {} not found", pane_ids[0]) }
 }
 
 /// IPC: swap two panes.

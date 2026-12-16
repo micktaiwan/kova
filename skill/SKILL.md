@@ -104,8 +104,8 @@ printf '%s\n' '{"cmd":"list-panes"}' | nc -U "$KOVA_SOCKET"
 | Undo a close | `{"cmd":"dispatch-action","action":"reopen-closed-pane"}` — puts the last closed pane back in its slot, its agent conversation resumed |
 | Resume a pane asleep since a relaunch, focus untouched | `{"cmd":"wake-pane","pane_id":42}` |
 | Pause a pane's agent to free its memory (`p` in Cmd+P) | `{"cmd":"pause-pane","pane_id":42}` → `{"paused":true}`, or `{"paused":false,"reason":"working, not paused"}` (also `no agent to pause`, `paused`, `cannot resume, not paused`); refused while the agent works, so it never loses a turn. `wake-pane` resumes it |
-| Layout | `resize-pane`, `swap-pane`, `merge-tab`, `merge-window`, `close-tab` |
-| Move a pane (put a stacked pane on the right, change its tab) | no direct command: `focus-pane` → `break-pane` → `merge-tab`, see [Moving a pane](#moving-a-pane-stacked--right-or-into-another-tab) |
+| Layout | `resize-pane`, `swap-pane`, `move-pane`, `merge-tab`, `merge-window`, `close-tab` |
+| Move panes to another tab, or gather them in a new titled tab (focus and tab on screen unchanged) | `{"cmd":"move-pane","pane_id":42,"tab_id":4}`, `{"cmd":"move-pane","pane_ids":[42,43],"new_tab":true,"title":"SOC2"}` → `tab_id`, `moved[].from_tab_id`, see [Moving panes](#moving-panes-between-tabs) |
 | Names and colors | `{"cmd":"rename-pane","pane_id":42,"title":"x"}` (the field is `title`, not `name`), `set-tab-title`, `set-tab-color` |
 | Any keyboard shortcut | `{"cmd":"dispatch-action","action":"equalize"}` |
 | Notify, the click focuses the pane | `{"cmd":"notify","pane_id":42,"title":"Claude Code","message":"done"}` |
@@ -165,22 +165,31 @@ printf '%s\n' '{"cmd":"list-panes"}' | nc -U "$KOVA_SOCKET"
   pane that has the keyboard in the host) and `notify` (handed to the host, which posts it; an
   error when the host registered no handler). Window, layout and `ask` commands are Kova.app's.
 
-## Moving a pane (stacked → right, or into another tab)
+## Moving panes between tabs
 
-There is no `move-pane` command, and `split` has no "redo in the other direction". The move is
-three existing commands, and the pane keeps its process (`do_break_pane` in
-`src/window/tabs.rs` extracts the pane as it is, nothing is killed):
+`move-pane` does it in one call, and the user's screen does not move: the tab on screen stays
+on screen (a new tab is not shown), the focused pane keeps the keyboard unless it is one of the
+panes leaving. Each pane keeps its process, its session, its custom title; it leaves its
+subject behind.
 
-1. `{"cmd":"focus-pane","pane_id":N}` — `break-pane` acts on the focused pane.
-2. `{"cmd":"dispatch-action","action":"break-pane"}` — N leaves for a new tab of its own, which
-   becomes the active one. Its `id` is the entry with `"active": true` in `list-tabs`.
-3. `{"cmd":"merge-tab","source_tab_id":<that id>,"target_tab_id":<destination tab id>}` — the
-   source's columns are **appended to the right** of the destination (`merge_active_tab_into`,
-   `tabs.rs`), so N comes back as the rightmost full-height column. There is no way to land it
-   left or below: for that, follow with `swap-pane`.
+- To an existing tab: `{"cmd":"move-pane","pane_id":42,"tab_id":4}` (or `"pane_ids":[…]`). The
+  panes land, in order, as the last columns of the tab.
+- Into a new tab: `{"cmd":"move-pane","pane_ids":[42,43,51],"new_tab":true,"title":"SOC2"}`.
+  The tab is inserted right after the tab on screen.
+- The reply gives `tab_id` (where they are now) and `moved: [{pane_id, from_tab_id}]`. Sending a
+  pane back is `{"cmd":"move-pane","pane_id":42,"tab_id":<its from_tab_id>}`, nothing to compute.
+  Every pane in `list-panes` also carries `tab_id`, the tab's id, which, unlike `tab` (a
+  position), does not shift when other tabs open or close. Both ids are renumbered when Kova
+  relaunches.
+- A source tab whose every pane leaves closes (`closed_tabs: [{tab_id, title}]` in the reply);
+  if it is the tab on screen, the move is refused. An error means nothing moved: every check runs
+  first. A pane already in the destination is listed in `unchanged`, not an error. Everything
+  must be in one window.
 
-Then `focus-pane` back on the pane the user was in, or the move leaves the keyboard on N. The
-destination tab id is the `id` in `list-tabs` (`list-panes` only gives `tab`, an index).
+Inside one tab (a stacked pane to the right), there is still no direct command:
+`focus-pane` N → `{"cmd":"dispatch-action","action":"break-pane"}` (N leaves for a new active
+tab) → `merge-tab` from that tab back to the original (N comes back as the rightmost column) →
+`focus-pane` on the pane the user was in. This path moves the user's screen; say so first.
 
 ## Reading `list-tabs`
 
@@ -264,6 +273,9 @@ Each pane carries `id`, `window`, `tab`, `cwd`, `title`, `focused`, `pid`, `chil
   never `send-keys` (typed text is not submitted the way a message is). It carries the name Claude
   Code derived from the directory even before any `/rename`, which `claude_session_name` does not.
   `null` for Codex, Pi, omp, tazu, and for a pane without Claude.
+  **A `peer_name` containing `@` is unreachable**: `SendMessage` rejects it ("to must be a bare
+  teammate name") and `claude_session_id` is rejected too. No address works for that session; say so
+  instead of retrying, and ask the user to `/rename` it without `@` (or answer through the user).
 - **A `null` `agent` does not prove a bare shell.** A pane with a meaningful `title` (not the directory name)
   and `agent: null` may be a live or dormant session: read `dormant_session_id` (below) and the pane content
   (`get-pane-content`) before deciding no session exists, and before asking or opening a second pane for it.

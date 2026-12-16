@@ -100,6 +100,13 @@ pub enum IpcCommand {
         source_tab_id: u32,
         target_tab_id: u32,
     },
+    /// Move panes, in order, to the end of an existing tab or of a new one,
+    /// without changing the tab on screen. All the panes and the tab must
+    /// live in one window.
+    MovePanes {
+        pane_ids: Vec<u32>,
+        target: crate::window::MoveTarget,
+    },
     /// Swap two panes. Both must live in the same tab.
     /// Same column → swap inside the column. Different columns → swap the whole columns.
     SwapPane { pane_id_a: u32, pane_id_b: u32 },
@@ -742,6 +749,7 @@ fn allowed_fields(cmd: &str) -> Option<&'static [&'static str]> {
         "list-tabs" => &[],
         "close-tab" => &["tab_id"],
         "merge-tab" => &["source_tab_id", "target_tab_id"],
+        "move-pane" => &["pane_id", "pane_ids", "tab_id", "new_tab", "title"],
         "swap-pane" => &["pane_id_a", "pane_id_b"],
         "resize-pane" => &["pane_id", "axis", "direction", "amount_pct"],
         "rename-pane" => &["pane_id", "title"],
@@ -1068,6 +1076,35 @@ pub(crate) fn parse_command(line: &str) -> Result<IpcCommand, String> {
                 source_tab_id,
                 target_tab_id,
             })
+        }
+        "move-pane" => {
+            let mut pane_ids: Vec<u32> = Vec::new();
+            if let Some(id) = v.get("pane_id") {
+                pane_ids.push(id.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or("\"pane_id\" must be a pane id")?);
+            }
+            if let Some(list) = v.get("pane_ids") {
+                let list = list.as_array().ok_or("\"pane_ids\" must be an array of pane ids")?;
+                for id in list {
+                    pane_ids.push(id.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or("\"pane_ids\" must be an array of pane ids")?);
+                }
+            }
+            if pane_ids.is_empty() {
+                return Err("missing \"pane_id\" or \"pane_ids\"".to_string());
+            }
+            let new_tab = v.get("new_tab").and_then(|b| b.as_bool()).unwrap_or(false);
+            let title = v.get("title").and_then(|t| t.as_str()).map(str::trim).filter(|t| !t.is_empty()).map(String::from);
+            let target = match (v.get("tab_id"), new_tab) {
+                (Some(_), true) => return Err("give \"tab_id\" or \"new_tab\", not both".to_string()),
+                (Some(_), false) => {
+                    if title.is_some() {
+                        return Err("\"title\" names a new tab: use it with \"new_tab\": true (set-tab-title renames an existing one)".to_string());
+                    }
+                    crate::window::MoveTarget::Tab(required_u32(&v, "tab_id")?)
+                }
+                (None, true) => crate::window::MoveTarget::NewTab { title },
+                (None, false) => return Err("missing \"tab_id\" (or \"new_tab\": true)".to_string()),
+            };
+            Ok(IpcCommand::MovePanes { pane_ids, target })
         }
         "swap-pane" => {
             let pane_id_a = required_u32(&v, "pane_id_a")?;
@@ -1721,6 +1758,30 @@ mod tests {
 
     fn err(line: &str) -> String {
         parse_command(line).err().expect("expected an error")
+    }
+
+    #[test]
+    fn move_pane_parses_one_or_many_panes_to_a_tab_or_a_new_tab() {
+        use crate::window::MoveTarget;
+        match parse_command(r#"{"cmd":"move-pane","pane_id":4,"tab_id":2}"#).unwrap() {
+            IpcCommand::MovePanes { pane_ids, target } => {
+                assert_eq!(pane_ids, vec![4]);
+                assert_eq!(target, MoveTarget::Tab(2));
+            }
+            _ => panic!("expected MovePanes"),
+        }
+        match parse_command(r#"{"cmd":"move-pane","pane_ids":[4,5],"new_tab":true,"title":" SOC2 "}"#).unwrap() {
+            IpcCommand::MovePanes { pane_ids, target } => {
+                assert_eq!(pane_ids, vec![4, 5]);
+                assert_eq!(target, MoveTarget::NewTab { title: Some("SOC2".into()) });
+            }
+            _ => panic!("expected MovePanes"),
+        }
+        assert!(err(r#"{"cmd":"move-pane","tab_id":2}"#).contains("pane_id"));
+        assert!(err(r#"{"cmd":"move-pane","pane_id":4}"#).contains("tab_id"));
+        assert!(err(r#"{"cmd":"move-pane","pane_id":4,"tab_id":2,"new_tab":true}"#).contains("not both"));
+        assert!(err(r#"{"cmd":"move-pane","pane_id":4,"tab_id":2,"title":"x"}"#).contains("new_tab"));
+        assert!(err(r#"{"cmd":"move-pane","pane_ids":"4","tab_id":2}"#).contains("array"));
     }
 
     // --- Characterization of the pane commands (13/10/2026, docs/embedding.md) ---

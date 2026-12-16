@@ -588,6 +588,33 @@ impl Tab {
         })
     }
 
+    /// A tab holding only `pane`, focused on it, with no title or color: the
+    /// shape a pane broken out of its tab, or moved into a new tab, lands in.
+    pub fn from_pane(pane: Pane, geometry_scale: f32) -> Self {
+        let focused = pane.id;
+        Tab {
+            id: alloc_tab_id(),
+            columns: vec![Column::new(pane)],
+            column_weights: vec![1.0],
+            custom_weights: vec![false],
+            focused_pane: focused,
+            custom_title: None,
+            color: None,
+            has_bell: false,
+            has_completion: false,
+            has_running: false,
+            fg_running_cache: false,
+            minimized_stack: Vec::new(),
+            scroll_offset_x: 0.0,
+            virtual_width_override: 0.0,
+            geometry_scale,
+            cell_h: Cell::new(0.0),
+            dock_geometry: Cell::new(DockGeometry::default()),
+            subjects: Vec::new(),
+            subject_colors: std::collections::HashMap::new(),
+        }
+    }
+
     /// Test-only: a tab laid out from the given columns of panes, focused on its
     /// first pane.
     #[cfg(test)]

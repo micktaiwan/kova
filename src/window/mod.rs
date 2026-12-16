@@ -5,7 +5,7 @@ mod duplicates;
 mod geometry;
 mod ipc_handlers;
 pub(crate) mod overlays;
-pub use ipc_handlers::{IpcMergeTabResult, IpcSwapPaneResult, SubjectError};
+pub use ipc_handlers::{IpcMergeTabResult, IpcSwapPaneResult, MoveError, MoveTarget, SubjectError};
 use overlays::{FilterState, RenamePaneState, RenameTabState};
 mod recent_projects_overlay;
 use recent_projects_overlay::RecentProjectsState;
@@ -36,7 +36,7 @@ use crate::appkit_input::{self, AppKitInput, PaneOrigin, ScrollAxisLock, copy_to
 use crate::config::{Config, TerminalConfig};
 use crate::input::{self, MouseAction, MouseResult};
 use crate::keybindings::{Action, KeyCombo, Keybindings};
-use crate::pane::{NavDirection, Pane, PaneId, SplitDirection, Tab, TabId, alloc_tab_id};
+use crate::pane::{NavDirection, Pane, PaneId, SplitDirection, Tab, TabId};
 use crate::renderer::{PaneViewport, Renderer};
 use crate::resize_repair::ResizeRepair;
 use crate::terminal::FilterMatch;

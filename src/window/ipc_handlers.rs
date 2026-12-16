@@ -35,9 +35,13 @@ pub fn pane_json(
     pane: &Pane,
     win_idx: usize,
     tab_idx: usize,
+    tab_id: TabId,
     focused: bool,
 ) -> serde_json::Value {
     let mut json = crate::ipc::host::surface_json(pane, &pane.display_title("shell"), pane.minimized, win_idx, tab_idx, focused);
+    // The tab's id, unlike `tab` (its position), does not move when another tab
+    // opens or closes: it is what `move-pane` takes to send a pane back.
+    json["tab_id"] = serde_json::json!(tab_id);
     // Kova.app's own: a library host has no subjects, and its panes carry no
     // such field.
     json["subject"] = serde_json::json!(pane.subject);
@@ -96,7 +100,7 @@ pub fn collect_panes_in(
         let is_active_tab = tab_idx == active_tab;
         tab.for_each_pane(&mut |pane| {
             let is_focused = pane.id == focused_id && is_active_tab && is_key_window;
-            out.push(pane_json(pane, win_idx, tab_idx, is_focused));
+            out.push(pane_json(pane, win_idx, tab_idx, tab.id, is_focused));
         });
     }
 }
@@ -111,6 +115,181 @@ pub fn send_keys_in(tabs: &[Tab], pane_id: PaneId, text: &str) -> bool {
         }
     }
     false
+}
+
+/// Where `move-pane` puts its panes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MoveTarget {
+    /// An existing tab of the window holding the panes.
+    Tab(TabId),
+    /// A new tab, inserted right after the tab on screen, titled `title`.
+    NewTab { title: Option<String> },
+}
+
+/// What `move-pane` did: the tab the panes now live in, each moved pane with
+/// the tab it came from (so a caller can send it back without reading
+/// `list-panes` first), the panes already there, and the source tabs the move
+/// emptied, closed with their title.
+#[derive(Debug, Default, PartialEq)]
+pub struct MoveReport {
+    pub tab_id: TabId,
+    pub moved: Vec<(PaneId, TabId)>,
+    pub unchanged: Vec<PaneId>,
+    pub closed_tabs: Vec<(TabId, String)>,
+}
+
+/// Why `move-pane` moved nothing.
+#[derive(Debug, PartialEq)]
+pub enum MoveError {
+    /// None of the panes is in this window: keep scanning.
+    NotHere,
+    /// Final answer, nothing moved.
+    Refused(String),
+}
+
+/// `move-pane` on one window's tabs: carry `pane_ids`, in that order, to the
+/// end of `target` as one column each. The tab on screen stays the tab on
+/// screen (`active` is the index of that tab, kept pointing at it as tabs come
+/// and go), and every pane keeps its process, its session and its name; it
+/// leaves its subject behind, like any pane changing tab.
+///
+/// All or nothing: every check runs before anything moves. A source tab the
+/// move empties closes, unless it is the tab on screen — that would change
+/// what the user is looking at, so the move is refused.
+pub fn move_panes_in(
+    tabs: &mut Vec<Tab>,
+    active: &mut usize,
+    pane_ids: &[PaneId],
+    target: &MoveTarget,
+    geometry_scale: f32,
+    screen_w: f32,
+    min_w: f32,
+) -> Result<MoveReport, MoveError> {
+    let mut ids: Vec<PaneId> = Vec::new();
+    for &id in pane_ids {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    let tab_of = |tabs: &Vec<Tab>, id: PaneId| tabs.iter().position(|t| t.contains(id));
+    let found: Vec<Option<usize>> = ids.iter().map(|&id| tab_of(tabs, id)).collect();
+    if found.iter().all(Option::is_none) {
+        return Err(MoveError::NotHere);
+    }
+    if let Some(p) = found.iter().position(Option::is_none) {
+        return Err(MoveError::Refused(format!(
+            "pane {} not found in the window holding pane {}",
+            ids[p],
+            ids[found.iter().position(Option::is_some).unwrap()]
+        )));
+    }
+    let dest_idx = match target {
+        MoveTarget::Tab(tab_id) => match tabs.iter().position(|t| t.id == *tab_id) {
+            Some(i) => Some(i),
+            None => {
+                return Err(MoveError::Refused(format!(
+                    "tab {} not found in the window holding pane {}",
+                    tab_id, ids[0]
+                )))
+            }
+        },
+        MoveTarget::NewTab { .. } => None,
+    };
+
+    let mut report = MoveReport::default();
+    let mut to_move: Vec<(PaneId, usize)> = Vec::new();
+    for (&id, src) in ids.iter().zip(found) {
+        let src = src.unwrap();
+        if Some(src) == dest_idx {
+            report.unchanged.push(id);
+        } else {
+            to_move.push((id, src));
+        }
+    }
+
+    // Source tabs every pane of which leaves.
+    let mut emptied: Vec<usize> = Vec::new();
+    for &(_, src) in &to_move {
+        if emptied.contains(&src) {
+            continue;
+        }
+        let mut count = 0;
+        tabs[src].for_each_pane(&mut |_| count += 1);
+        let leaving = to_move.iter().filter(|(_, s)| *s == src).count();
+        if leaving == count {
+            if src == *active {
+                return Err(MoveError::Refused(format!(
+                    "moving every pane of tab {} would close it, and it is the tab on screen; use merge-tab instead",
+                    tabs[src].id
+                )));
+            }
+            emptied.push(src);
+        }
+    }
+    let closed: Vec<(TabId, String)> = emptied.iter().map(|&i| (tabs[i].id, tabs[i].title())).collect();
+    let active_id = tabs[*active].id;
+
+    let mut dest_id = match dest_idx {
+        Some(i) => Some(tabs[i].id),
+        None => None,
+    };
+    for &(pane_id, _) in &to_move {
+        let src = tab_of(tabs, pane_id).expect("checked above");
+        let from_id = tabs[src].id;
+        let was_minimized = tabs[src].minimized_stack.contains(&pane_id);
+        let old_columns = tabs[src].num_visible_columns();
+        let Some(pane) = tabs[src].extract_pane(pane_id) else { continue };
+        if !tabs[src].columns.is_empty() {
+            let source = &mut tabs[src];
+            source.minimized_stack.retain(|&id| id != pane_id);
+            let restored = source.ensure_visible_pane();
+            if source.focused_pane == pane_id || !source.contains(source.focused_pane) {
+                source.focused_pane = restored
+                    .or_else(|| source.first_visible_pane())
+                    .unwrap_or_else(|| source.first_pane().id);
+            }
+            let new_columns = source.num_visible_columns();
+            source.scale_virtual_width(old_columns, new_columns);
+            source.clamp_scroll(screen_w, min_w);
+        }
+        let dest = match dest_id.and_then(|id| tabs.iter().position(|t| t.id == id)) {
+            Some(d) => {
+                let old_columns = tabs[d].num_visible_columns();
+                tabs[d].append_column(pane);
+                let new_columns = tabs[d].num_visible_columns();
+                tabs[d].scale_virtual_width(old_columns, new_columns);
+                d
+            }
+            None => {
+                let mut tab = Tab::from_pane(pane, geometry_scale);
+                if let MoveTarget::NewTab { title } = target {
+                    tab.custom_title = title.clone();
+                }
+                dest_id = Some(tab.id);
+                let at = tabs.iter().position(|t| t.id == active_id).map_or(tabs.len(), |a| a + 1);
+                tabs.insert(at, tab);
+                at
+            }
+        };
+        if was_minimized {
+            tabs[dest].minimized_stack.push(pane_id);
+        }
+        report.moved.push((pane_id, from_id));
+    }
+
+    tabs.retain(|t| !t.columns.is_empty());
+    if let Some(d) = dest_id.and_then(|id| tabs.iter().position(|t| t.id == id)) {
+        let dest = &mut tabs[d];
+        let restored = dest.ensure_visible_pane();
+        if let Some(r) = restored {
+            dest.focused_pane = r;
+        }
+        dest.clamp_scroll(screen_w, min_w);
+        report.tab_id = dest.id;
+    }
+    *active = tabs.iter().position(|t| t.id == active_id).unwrap_or(0);
+    report.closed_tabs = closed;
+    Ok(report)
 }
 
 /// `list-tabs` for one window's tabs, in tab order. A tab is `active` only if it
@@ -401,7 +580,7 @@ impl KovaView {
             if let Some(pane) = tab.pane(pane_id) {
                 let focused =
                     pane.id == tab.focused_pane && tab_idx == active_tab && is_key_window;
-                return Some(pane_json(pane, win_idx, tab_idx, focused));
+                return Some(pane_json(pane, win_idx, tab_idx, tab.id, focused));
             }
         }
         None
@@ -744,6 +923,31 @@ impl KovaView {
         IpcMergeTabResult::Merged
     }
 
+    /// IPC: `move-pane`, see [`move_panes_in`]. The tab on screen and the
+    /// focused pane stay put, unless the focused pane is one of those moving:
+    /// its tab then focuses another of its panes.
+    pub fn ipc_move_panes(&self, pane_ids: &[PaneId], target: &MoveTarget) -> Result<MoveReport, MoveError> {
+        let full = self.drawable_viewport();
+        let min_w = self.min_split_width_px();
+        let scale = self.backing_scale();
+        let mut active = self.ivars().active_tab.get();
+        let report = {
+            let mut tabs = self.ivars().tabs.borrow_mut();
+            let report = move_panes_in(&mut tabs, &mut active, pane_ids, target, scale, full.width, min_w)?;
+            if let Some(tab) = tabs.get(active) {
+                tab.mark_all_dirty();
+            }
+            report
+        };
+        self.ivars().active_tab.set(active);
+        self.resize_all_panes();
+        log::info!(
+            "IPC: moved panes {:?} to tab {} (unchanged {:?}, closed tabs {:?})",
+            report.moved, report.tab_id, report.unchanged, report.closed_tabs
+        );
+        Ok(report)
+    }
+
     /// IPC: swap two panes. Both must live in the same tab.
     pub fn ipc_swap_pane(&self, pane_id_a: PaneId, pane_id_b: PaneId) -> IpcSwapPaneResult {
         if pane_id_a == pane_id_b {
@@ -918,6 +1122,108 @@ mod tests {
     use crate::terminal::DumpMode;
     use std::os::fd::OwnedFd;
 
+    /// Two tabs plus a third: [a b] [c] [d e], the first on screen.
+    fn three_tabs() -> (Vec<Tab>, [PaneId; 5], Vec<OwnedFd>) {
+        let mut fds = Vec::new();
+        let mut mk = || {
+            let (p, fd) = Pane::capture(10, 2);
+            fds.push(fd);
+            p
+        };
+        let (a, b, c, d, e) = (mk(), mk(), mk(), mk(), mk());
+        let ids = [a.id, b.id, c.id, d.id, e.id];
+        let tabs = vec![
+            Tab::with_columns(vec![vec![a], vec![b]]),
+            Tab::with_columns(vec![vec![c]]),
+            Tab::with_columns(vec![vec![d, e]]),
+        ];
+        (tabs, ids, fds)
+    }
+
+    fn ids_of(tab: &Tab) -> Vec<PaneId> {
+        let mut out = Vec::new();
+        tab.for_each_pane(&mut |p| out.push(p.id));
+        out
+    }
+
+    #[test]
+    fn a_pane_moves_to_the_end_of_another_tab_and_comes_back_by_its_tab_id() {
+        let (mut tabs, [a, b, c, d, e], _fds) = three_tabs();
+        let (t0, t2) = (tabs[0].id, tabs[2].id);
+        let mut active = 0;
+        let r = move_panes_in(&mut tabs, &mut active, &[e], &MoveTarget::Tab(t0), 2.0, 1000.0, 100.0).unwrap();
+        assert_eq!(r.tab_id, t0);
+        assert_eq!(r.moved, vec![(e, t2)], "the reply says where it came from");
+        assert_eq!(ids_of(&tabs[0]), vec![a, b, e], "last column of the target");
+        assert_eq!(ids_of(&tabs[2]), vec![d]);
+        assert_eq!(active, 0, "the tab on screen does not change");
+        assert_eq!(tabs[0].focused_pane, a, "nor its focused pane");
+
+        let r = move_panes_in(&mut tabs, &mut active, &[e], &MoveTarget::Tab(r.moved[0].1), 2.0, 1000.0, 100.0).unwrap();
+        assert_eq!(r.tab_id, t2);
+        assert_eq!(ids_of(&tabs[2]), vec![d, e]);
+        assert_eq!(ids_of(&tabs[1]), vec![c]);
+    }
+
+    #[test]
+    fn panes_gathered_in_a_new_titled_tab_land_after_the_tab_on_screen_without_showing_it() {
+        let (mut tabs, [a, b, c, d, e], _fds) = three_tabs();
+        tabs[2].subjects.push("auth".into());
+        let (t1, t2) = (tabs[1].id, tabs[2].id);
+        let mut active = 2;
+        let r = move_panes_in(
+            &mut tabs, &mut active, &[c, d, c], &MoveTarget::NewTab { title: Some("SOC2".into()) }, 2.0, 1000.0, 100.0,
+        )
+        .unwrap();
+        assert_eq!(r.moved, vec![(c, t1), (d, t2)], "in order, duplicates once");
+        assert_eq!(r.closed_tabs.len(), 1, "c was alone in its tab: that tab closes");
+        assert_eq!(r.closed_tabs[0].0, t1);
+        assert_eq!(tabs.len(), 3);
+        assert_eq!(tabs[active].id, t2, "still the tab on screen, though its index moved");
+        assert_eq!(tabs[active].focused_pane, e, "its focused pane left: another of its panes takes the focus");
+        assert_eq!(ids_of(&tabs[active]), vec![e]);
+        let new = &tabs[active + 1];
+        assert_eq!(new.id, r.tab_id);
+        assert_eq!(new.custom_title.as_deref(), Some("SOC2"));
+        assert_eq!(ids_of(new), vec![c, d]);
+        assert_eq!(ids_of(&tabs[0]), vec![a, b]);
+    }
+
+    #[test]
+    fn a_move_that_would_close_the_tab_on_screen_or_cross_windows_moves_nothing() {
+        let (mut tabs, [a, b, c, _d, _e], _fds) = three_tabs();
+        let t1 = tabs[1].id;
+        let mut active = 0;
+        let before: Vec<Vec<PaneId>> = tabs.iter().map(ids_of).collect();
+        let r = move_panes_in(&mut tabs, &mut active, &[a, b], &MoveTarget::Tab(t1), 2.0, 1000.0, 100.0);
+        assert!(matches!(r, Err(MoveError::Refused(m)) if m.contains("merge-tab")));
+        let r = move_panes_in(&mut tabs, &mut active, &[a, 9999], &MoveTarget::Tab(t1), 2.0, 1000.0, 100.0);
+        assert!(matches!(r, Err(MoveError::Refused(m)) if m.contains("9999")), "all or nothing");
+        let r = move_panes_in(&mut tabs, &mut active, &[a], &MoveTarget::Tab(424242), 2.0, 1000.0, 100.0);
+        assert!(matches!(r, Err(MoveError::Refused(_))));
+        let r = move_panes_in(&mut tabs, &mut active, &[9999], &MoveTarget::Tab(t1), 2.0, 1000.0, 100.0);
+        assert_eq!(r, Err(MoveError::NotHere), "another window may hold it");
+        assert_eq!(tabs.iter().map(ids_of).collect::<Vec<_>>(), before);
+
+        let r = move_panes_in(&mut tabs, &mut active, &[c], &MoveTarget::Tab(t1), 2.0, 1000.0, 100.0).unwrap();
+        assert_eq!(r.unchanged, vec![c], "already there: nothing to do, no error");
+        assert!(r.moved.is_empty());
+    }
+
+    #[test]
+    fn a_minimized_pane_stays_minimized_and_a_tab_never_shows_nothing() {
+        let (mut tabs, [_a, b, c, _d, _e], _fds) = three_tabs();
+        let t1 = tabs[1].id;
+        tabs[0].minimize_pane(b);
+        assert!(tabs[0].minimized_stack.contains(&b));
+        let mut active = 2;
+        move_panes_in(&mut tabs, &mut active, &[b], &MoveTarget::Tab(t1), 2.0, 1000.0, 100.0).unwrap();
+        assert!(!tabs[0].minimized_stack.contains(&b));
+        assert!(tabs[1].minimized_stack.contains(&b), "carried with its state");
+        assert_eq!(tabs[1].focused_pane, c);
+        let _ = c;
+    }
+
     fn pane(text: &str) -> (Pane, OwnedFd) {
         let (p, fd) = Pane::capture(20, 4);
         {
@@ -1066,6 +1372,7 @@ mod tests {
         assert_eq!(row(b_id)["focused"], true);
         assert_eq!(row(c_id)["focused"], false, "focused in its tab, but the tab is not active");
         assert_eq!(row(c_id)["tab"], 1);
+        assert_eq!(row(c_id)["tab_id"], tabs[1].id, "the tab's stable id, next to its position");
         assert_eq!(row(a_id)["window"], 3);
 
         let mut out = Vec::new();
@@ -1077,7 +1384,7 @@ mod tests {
     fn pane_json_shape() {
         let (a, _fa) = pane("");
         a.set_awaiting();
-        let v = pane_json(&a, 1, 2, true);
+        let v = pane_json(&a, 1, 2, 7, true);
         let keys: Vec<&str> = v.as_object().unwrap().keys().map(|k| k.as_str()).collect();
         let mut keys = keys;
         keys.sort();
@@ -1085,12 +1392,12 @@ mod tests {
             "agent", "agent_session_id", "agent_session_name", "auto_paused", "awaiting", "awaiting_seen",
             "awaiting_since", "background_work", "child_processes", "claude_config_dir", "claude_session_id", "claude_session_name",
             "created_at", "cwd", "dormant_session_id", "focused", "id", "is_idle", "kind", "minimized", "paused", "peer_name", "pid", "subject", "tab",
-            "title", "window", "working",
+            "tab_id", "title", "window", "working",
         ]);
         assert_eq!(v["subject"], serde_json::Value::Null, "a pane in no subject");
         let (mut b, _fb) = pane("");
         b.subject = Some("auth".into());
-        assert_eq!(pane_json(&b, 0, 0, false)["subject"], "auth");
+        assert_eq!(pane_json(&b, 0, 0, 7, false)["subject"], "auth");
         assert_eq!(v["id"], a.id);
         assert_eq!(v["window"], 1);
         assert_eq!(v["tab"], 2);
@@ -1104,7 +1411,7 @@ mod tests {
         assert!(v["agent"].is_null(), "a bare shell has no agent");
         assert!(v["claude_session_id"].is_null());
         a.mark_awaiting_seen();
-        assert_eq!(pane_json(&a, 1, 2, true)["awaiting_seen"], true);
+        assert_eq!(pane_json(&a, 1, 2, 7, true)["awaiting_seen"], true);
     }
 
     // --- The same per-window functions behind `crate::ipc::host::dispatch` ---
