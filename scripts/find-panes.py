@@ -55,6 +55,9 @@ def ask(path, payload, timeout=3.0):
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     flags = {a for a in sys.argv[1:] if a.startswith("--")}
+    if flags & {"--help", "--h"} or "-h" in sys.argv[1:]:
+        print(__doc__)
+        sys.exit(0)
     if not args:
         print(__doc__, file=sys.stderr)
         sys.exit(2)
