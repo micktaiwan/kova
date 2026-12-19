@@ -1,6 +1,14 @@
 # Kova
 
+<img align="right" width="240" alt="Kova keyboard in stop motion. A native terminal for Mac." src="https://github.com/user-attachments/assets/5191da9b-c75e-4cf5-b6fc-9684d9fa245e">
+
 A blazing-fast macOS terminal built from scratch with Rust and Metal. No Electron, no cross-platform compromises — just native GPU rendering on Mac.
+
+Watch the 25-second demo to see how to split panes, reply to an agent, and jump to the next unread pane.
+
+<br clear="right">
+
+https://github.com/user-attachments/assets/8bc06907-2498-4a09-a6aa-9df745033f66
 
 ## Features
 
