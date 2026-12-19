@@ -211,7 +211,7 @@ fn open_transcript_in(pid: u32, omp_root: &Path) -> Option<PathBuf> {
     }
     let count = size as usize / std::mem::size_of::<libc::proc_fdinfo>();
 
-    let mut best: Option<(bool, u64, PathBuf)> = None;
+    let mut best: Option<((bool, bool, u64), PathBuf)> = None;
     for fd in &fds[..count] {
         let mut info: VnodeFdInfoWithPath = unsafe { std::mem::zeroed() };
         let got = unsafe {
@@ -231,12 +231,12 @@ fn open_transcript_in(pid: u32, omp_root: &Path) -> Option<PathBuf> {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        // `~/.omp` covers the default agent dir and every profile; a custom
-        // `--session-dir` elsewhere is not found, and the pane keeps its last
-        // command.
-        if session_id_from_file_name(name).is_none() || !path.starts_with(omp_root) {
+        if session_id_from_file_name(name).is_none() {
             continue;
         }
+        // `~/.omp` covers the default agent dir and every profile. A journal
+        // elsewhere is a custom `--session-dir`: taken when nothing is open there.
+        let at_home = path.starts_with(omp_root);
         let meta = std::fs::metadata(&path).ok();
         let modified = meta
             .as_ref()
@@ -249,13 +249,13 @@ fn open_transcript_in(pid: u32, omp_root: &Path) -> Option<PathBuf> {
         // Non-parented first (the interactive session), then the newest.
         let better = match &best {
             None => true,
-            Some((parent, seen, _)) => (!parented, modified) > (!*parent, *seen),
+            Some((rank, _)) => (at_home, !parented, modified) > *rank,
         };
         if better {
-            best = Some((parented, modified, path));
+            best = Some(((at_home, !parented, modified), path));
         }
     }
-    best.map(|(_, _, path)| path)
+    best.map(|(_, path)| path)
 }
 
 /// True when the session header names a parent session (a subagent).

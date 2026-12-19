@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="920" height="246" viewBox="0 0 920 246" role="img" aria-labelledby="title description">
+  <title id="title">Jump to unread output with Cmd+J</title>
+  <desc id="description">While the Server tab is active, a green dot on Tests marks a finished command. Cmd+J switches to Tests and clears the dot.</desc>
+  <defs>
+    <clipPath id="frame"><rect x="1" y="1" width="358" height="156" rx="10"/></clipPath>
+    <g id="window">
+      <rect width="360" height="158" rx="11" fill="#12151c" stroke="#424c60"/>
+      <path d="M1 43V11Q1 1 11 1H349Q359 1 359 11V43Z" fill="#272d3b"/>
+      <circle cx="19" cy="22" r="5" fill="#ff655d"/>
+      <circle cx="36" cy="22" r="5" fill="#ffbd44"/>
+      <circle cx="53" cy="22" r="5" fill="#39cc56"/>
+      <path d="M70 1V43M215 1V43" stroke="#424c60"/>
+    </g>
+    <g id="active">
+      <path d="M0 1H144V43H0Z" fill="#29497c"/>
+      <path d="M0 42H144" stroke="#88baff" stroke-width="3"/>
+    </g>
+  </defs>
+
+  <rect width="920" height="246" rx="16" fill="#1c212c"/>
+  <g fill="#f3f6ff" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="22" font-weight="bold">
+    <text x="204" y="41">Tests finish in another tab</text>
+    <text x="716" y="41">Jump to the results</text>
+  </g>
+
+  <g font-family="Menlo, Consolas, monospace" font-size="18" fill="#edf2fc">
+    <g transform="translate(24 63)">
+      <use xlink:href="#window"/>
+      <use xlink:href="#active" x="71"/>
+      <text x="94" y="28">1: Server</text>
+      <text x="232" y="28" fill="#c2cada">2: Tests</text>
+      <circle cx="337" cy="22" r="13" fill="#33cc4d" opacity=".15"/>
+      <circle cx="337" cy="22" r="7" fill="#33cc4d"/>
+      <text x="21" y="77"><tspan fill="#8bbcff">$</tspan> cargo run</text>
+      <text x="21" y="105" fill="#bac5d9">Listening on :8080</text>
+      <text x="21" y="133">GET /health <tspan fill="#79e09a">200 OK</tspan></text>
+    </g>
+    <g transform="translate(536 63)">
+      <use xlink:href="#window"/>
+      <g clip-path="url(#frame)"><use xlink:href="#active" x="215"/></g>
+      <text x="94" y="28" fill="#c2cada">1: Server</text>
+      <text x="244" y="28">2: Tests</text>
+      <text x="21" y="77"><tspan fill="#8bbcff">$</tspan> cargo test</text>
+      <text x="21" y="105"><tspan fill="#79e09a">12 passed</tspan>, 0 failed</text>
+      <text x="21" y="133" fill="#8bbcff">$</text>
+      <rect x="43" y="118" width="10" height="19" fill="#edf2fc"/>
+    </g>
+  </g>
+
+  <g fill="#323e54" stroke="#6f86a9">
+    <rect x="409" y="96" width="47" height="45" rx="8"/>
+    <rect x="464" y="96" width="47" height="45" rx="8"/>
+  </g>
+  <path d="M427 113h11v11h-11z M427 113h-4a4 4 0 1 1 4-4v4
+           M438 113v-4a4 4 0 1 1 4 4h-4 M438 124h4a4 4 0 1 1-4 4v-4
+           M427 124v4a4 4 0 1 1-4-4h4" fill="none" stroke="#f3f6ff" stroke-width="2.4"/>
+  <text x="488" y="127" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="24" font-weight="bold" fill="#f3f6ff">J</text>
+  <path d="M411 169H508m-12-12 12 12-12 12" fill="none" stroke="#88baff" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

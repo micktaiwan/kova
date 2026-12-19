@@ -47,6 +47,10 @@ pub struct Asker {
     /// conversation that ran `kova ask`.
     #[serde(default)]
     pub session_id: Option<String>,
+    /// Where omp or Pi keeps that conversation, when it was started with a
+    /// `--session-dir` of its own: without it `--resume <id>` finds nothing.
+    #[serde(default)]
+    pub session_dir: Option<String>,
     /// `KOVA_PANE_ID` and `KOVA_SOCKET` of the pane it runs in, when that terminal is Kova.
     #[serde(default)]
     pub pane_id: Option<u32>,
@@ -65,10 +69,12 @@ impl Asker {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| cwd.to_string());
         let (agent, session_id) = agent_and_session(&env);
+        let session_dir = session_id.as_deref().and_then(|id| custom_session_dir(&env, agent, id));
         Asker {
             name: name.unwrap_or(default_name),
             agent,
             session_id,
+            session_dir,
             pane_id: env("KOVA_PANE_ID").and_then(|p| p.parse().ok()),
             kova_socket: env("KOVA_SOCKET").filter(|s| !s.is_empty()),
             cwd: Some(cwd.to_string()),
@@ -115,6 +121,31 @@ fn agent_and_session(
         return (agent, Some(id));
     }
     (crate::agent_session::Agent::Claude, None)
+}
+
+/// The directory of `PI_SESSION_FILE` when it lies outside the agent's own home
+/// (`~/.omp`, `~/.pi`), where a lookup by id does not go.
+fn custom_session_dir(
+    env: &impl Fn(&str) -> Option<String>,
+    agent: crate::agent_session::Agent,
+    session_id: &str,
+) -> Option<String> {
+    use crate::agent_session::Agent;
+    if !matches!(agent, Agent::Omp | Agent::Pi) {
+        return None;
+    }
+    let file = env("PI_SESSION_FILE")?;
+    let path = Path::new(&file);
+    let named = path.file_name()?.to_str().and_then(crate::omp_session::session_id_from_file_name);
+    if named.as_deref() != Some(session_id) || file.contains("/.omp/") || file.contains("/.pi/") {
+        return None;
+    }
+    path.parent()?.to_str().filter(|d| is_safe_session_dir(d)).map(String::from)
+}
+
+/// A directory that may be typed on a resume line: absolute, no control character.
+fn is_safe_session_dir(dir: &str) -> bool {
+    dir.starts_with('/') && !dir.chars().any(char::is_control)
 }
 
 /// One question, as it travels on the socket and sits on disk.
@@ -432,6 +463,7 @@ pub enum Delivery {
     Resume {
         agent: crate::agent_session::Agent,
         session_id: String,
+        session_dir: Option<String>,
         cwd: Option<String>,
     },
     /// The conversation is still open in a process Kova cannot type into:
@@ -459,6 +491,7 @@ pub fn delivery(asker: &Asker, pane_holds_session: bool, live_pid: Option<i32>) 
     Delivery::Resume {
         agent: asker.agent,
         session_id: session,
+        session_dir: asker.session_dir.clone(),
         cwd: asker.cwd.clone(),
     }
 }
@@ -850,12 +883,14 @@ pub fn deliver_line(id: &str, asker: &Asker, message: &str, own_socket: &str, ma
         Delivery::Resume {
             agent,
             session_id,
+            session_dir,
             cwd,
         } => resume(
             done,
             id,
             agent,
             &session_id,
+            session_dir.as_deref(),
             cwd.as_deref(),
             &message,
             own_socket,
@@ -877,6 +912,7 @@ pub fn deliver_line(id: &str, asker: &Asker, message: &str, own_socket: &str, ma
                     id,
                     asker.agent,
                     session,
+                    asker.session_dir.as_deref(),
                     asker.cwd.as_deref(),
                     &message,
                     own_socket,
@@ -996,8 +1032,10 @@ fn holding_pane(asker: &Asker, live: Option<i32>) -> bool {
 pub fn resume_line(
     agent: crate::agent_session::Agent,
     session_id: &str,
+    session_dir: Option<&str>,
     message: &str,
 ) -> Option<String> {
+    use crate::agent_session::Agent;
     if !is_safe_session_id(session_id) {
         return None;
     }
@@ -1009,7 +1047,16 @@ pub fn resume_line(
     } else {
         crate::agent_session::resume_command(agent, session_id, None, None)?
     };
-    Some(format!("{} {}", base, shell_quote(message)))
+    let dir = match session_dir {
+        Some(dir) if matches!(agent, Agent::Omp | Agent::Pi) => {
+            if !is_safe_session_dir(dir) {
+                return None;
+            }
+            format!(" --session-dir {}", shell_quote(dir))
+        }
+        _ => String::new(),
+    };
+    Some(format!("{}{} {}", base, dir, shell_quote(message)))
 }
 
 /// The directory conversation `session_id` ran in, read from its transcript
@@ -1036,6 +1083,28 @@ pub fn transcript_cwd(projects: &Path, session_id: &str) -> Option<String> {
 /// How long after Enter a reopened conversation must still be running.
 const RESUME_CHECK: Duration = Duration::from_secs(10);
 
+/// What became of the pane a conversation was reopened in, `RESUME_CHECK` later.
+#[derive(Debug, PartialEq, Eq)]
+enum Reopened {
+    Running,
+    /// The pane is gone. An agent that fails to start leaves its shell behind,
+    /// so only the user closes it: reopening it at the next launch would undo that.
+    Closed,
+    /// Back at the shell, or Kova did not answer.
+    Failed,
+}
+
+fn reopened(panes: Option<&[serde_json::Value]>, pane: u64) -> Reopened {
+    let Some(panes) = panes else { return Reopened::Failed };
+    let Some(found) = panes.iter().find(|p| p.get("id").and_then(|v| v.as_u64()) == Some(pane)) else {
+        return Reopened::Closed;
+    };
+    match found.get("is_idle").and_then(|v| v.as_bool()) {
+        Some(false) => Reopened::Running,
+        _ => Reopened::Failed,
+    }
+}
+
 /// Reopen the conversation in a new tab of this Kova, in its directory, with
 /// the answer as its next prompt: visible, so the user sees the agent go on.
 fn resume(
@@ -1043,12 +1112,13 @@ fn resume(
     id: &str,
     agent: crate::agent_session::Agent,
     session_id: &str,
+    session_dir: Option<&str>,
     cwd: Option<&str>,
     message: &str,
     own_socket: &str,
 ) {
-    let Some(line) = resume_line(agent, session_id, message) else {
-        log::warn!("ask {}: refusing to resume a non-plain session id", id);
+    let Some(line) = resume_line(agent, session_id, session_dir, message) else {
+        log::warn!("ask {}: refusing to resume a non-plain session id or directory", id);
         return;
     };
     // `claude --resume <id>` only finds a conversation from the directory it
@@ -1086,13 +1156,13 @@ fn resume(
     // `new-tab` types its command once the shell is ready and leaves it for
     // review, without Enter. Press Enter once the line shows in the pane: an
     // Enter sent earlier would reach the shell before the line.
-    let marker = format!("--resume {}", session_id);
+    let marker = session_id;
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     let mut shown = false;
     while std::time::Instant::now() < deadline {
         let content = request(own_socket, serde_json::json!({"cmd": "get-pane-content", "panes": [pane]}), Duration::from_secs(3));
         let text = content.as_ref().and_then(|c| c.pointer("/data/panes/0/text")).and_then(|t| t.as_str()).unwrap_or("");
-        if text.contains(&marker) {
+        if text.contains(marker) {
             shown = true;
             break;
         }
@@ -1117,24 +1187,22 @@ fn resume(
     // also shows the typed line, question and answer included, which may say
     // anything. Still back at the shell after the wait: the answer stays on disk.
     std::thread::sleep(RESUME_CHECK);
-    let panes = request(own_socket, serde_json::json!({"cmd": "list-panes"}), Duration::from_secs(3));
-    let idle = panes
-        .as_ref()
-        .and_then(|r| r.get("data"))
-        .and_then(|d| d.as_array())
-        .and_then(|list| list.iter().find(|p| p.get("id").and_then(|v| v.as_u64()) == Some(pane)))
-        .and_then(|p| p.get("is_idle"))
-        .and_then(|v| v.as_bool());
-    if idle != Some(false) {
-        log::warn!(
-            "ask {}: claude is not running in pane {} {:?} after reopening session {}, {}",
-            id,
-            pane,
-            RESUME_CHECK,
-            session_id,
-            kept()
-        );
-        return;
+    let panes = list_panes(own_socket);
+    match reopened(panes.as_deref(), pane) {
+        Reopened::Running => {}
+        Reopened::Closed => log::info!("ask {}: pane {} was closed right after reopening session {}, not retried", id, pane, session_id),
+        Reopened::Failed => {
+            log::warn!(
+                "ask {}: {} is not running in pane {} {:?} after reopening session {}, {}",
+                id,
+                agent.as_str(),
+                pane,
+                RESUME_CHECK,
+                session_id,
+                kept()
+            );
+            return;
+        }
     }
     log::info!("ask {}: reopened session {} in a new tab (pane {}) in {}", id, session_id, pane, cwd.unwrap_or("-"));
     done();
@@ -2313,6 +2381,7 @@ mod tests {
             name: "routine".into(),
             agent: crate::agent_session::Agent::Claude,
             session_id: Some("abc-123".into()),
+            session_dir: None,
             pane_id: Some(7),
             kova_socket: Some("/tmp/kova-1.sock".into()),
             cwd: Some("/tmp/w".into()),
@@ -2360,6 +2429,7 @@ mod tests {
             Delivery::Resume {
                 agent: crate::agent_session::Agent::Claude,
                 session_id: "abc-123".into(),
+                session_dir: None,
                 cwd: Some("/tmp/w".into()),
             }
         );
@@ -2373,6 +2443,7 @@ mod tests {
             Delivery::Resume {
                 agent: crate::agent_session::Agent::Claude,
                 session_id: "abc-123".into(),
+                session_dir: None,
                 cwd: Some("/tmp/w".into()),
             }
         );
@@ -2408,6 +2479,7 @@ mod tests {
                 name: "app".into(),
                 agent: crate::agent_session::Agent::Claude,
                 session_id: Some("e2e1d3cf-7cc0-48a2".into()),
+                session_dir: None,
                 pane_id: Some(3),
                 kova_socket: Some("/tmp/k.sock".into()),
                 cwd: Some("/Users/x/projects/app".into()),
@@ -2433,7 +2505,7 @@ mod tests {
         assert_eq!(asker.agent, crate::agent_session::Agent::Tazu);
         assert_eq!(asker.session_id.as_deref(), Some("20261101-132200-ab12"));
         assert_eq!(
-            resume_line(crate::agent_session::Agent::Tazu, "20261101-132200-ab12", "ok").as_deref(),
+            resume_line(crate::agent_session::Agent::Tazu, "20261101-132200-ab12", None, "ok").as_deref(),
             Some("tazu --resume 20261101-132200-ab12 'ok'")
         );
         let odd = |k: &str| (k == "TAZU_SESSION_ID").then(|| "a;b c".to_string());
@@ -2741,6 +2813,7 @@ mod tests {
             resume_line(
                 crate::agent_session::Agent::Claude,
                 "abc-1",
+                None,
                 "[Kova] it's \"ok\""
             )
             .as_deref(),
@@ -2750,19 +2823,57 @@ mod tests {
             resume_line(
                 crate::agent_session::Agent::Omp,
                 "abc-1",
+                None,
                 "[Kova] it's \"ok\""
             )
             .as_deref(),
             Some("omp --resume abc-1 '[Kova] it'\\''s \"ok\"'")
         );
         assert_eq!(
-            resume_line(crate::agent_session::Agent::Claude, "abc; rm", "m"),
+            resume_line(crate::agent_session::Agent::Claude, "abc; rm", None, "m"),
             None
         );
         assert_eq!(
-            resume_line(crate::agent_session::Agent::Omp, "abc; rm", "m"),
+            resume_line(crate::agent_session::Agent::Omp, "abc; rm", None, "m"),
             None
         );
+    }
+
+    #[test]
+    fn a_conversation_kept_in_its_own_directory_is_resumed_from_there() {
+        let asker = |file: &'static str| {
+            Asker::from_env(
+                move |k| match k {
+                    "OMPCODE" => Some("1".to_string()),
+                    "PI_SESSION_FILE" => Some(file.to_string()),
+                    _ => None,
+                },
+                None,
+                "/w",
+            )
+        };
+        let own = asker("/Users/x/my jobs/run/2026-12-19T10-16-54-597Z_01a28dcd-f445.jsonl");
+        assert_eq!(own.session_dir.as_deref(), Some("/Users/x/my jobs/run"));
+        let Delivery::Resume { agent, session_id, session_dir, .. } = delivery(&own, false, None) else {
+            panic!("a closed conversation is reopened");
+        };
+        assert_eq!(
+            resume_line(agent, &session_id, session_dir.as_deref(), "ok").as_deref(),
+            Some("omp --resume 01a28dcd-f445 --session-dir '/Users/x/my jobs/run' 'ok'")
+        );
+        let shared = asker("/Users/x/.omp/agent/sessions/-w/2026-12-19T10-16-54-597Z_01a28dcd-f445.jsonl");
+        assert_eq!(shared.session_dir, None);
+        assert_eq!(asker("relative/t_01a28dcd-f445.jsonl").session_dir, None);
+        assert_eq!(resume_line(crate::agent_session::Agent::Omp, "abc", Some("/a\nrm"), "m"), None);
+    }
+
+    #[test]
+    fn a_pane_closed_after_the_resume_is_not_a_failure() {
+        let panes = [serde_json::json!({"id": 4, "is_idle": false}), serde_json::json!({"id": 5, "is_idle": true})];
+        assert_eq!(reopened(Some(&panes), 4), Reopened::Running);
+        assert_eq!(reopened(Some(&panes), 5), Reopened::Failed);
+        assert_eq!(reopened(Some(&panes), 6), Reopened::Closed);
+        assert_eq!(reopened(None, 4), Reopened::Failed);
     }
 
     #[test]

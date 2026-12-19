@@ -112,6 +112,9 @@ fn owner_asker(last: &Asker, owner: Option<&PaneInfo>, own_socket: &str) -> Aske
     let mut asker = last.clone();
     if let Some(p) = owner {
         if let Some((agent, session)) = &p.agent {
+            if asker.session_id.as_ref() != Some(session) {
+                asker.session_dir = None;
+            }
             asker.agent = *agent;
             asker.session_id = Some(session.clone());
         }
