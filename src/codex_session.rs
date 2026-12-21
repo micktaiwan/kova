@@ -1,27 +1,15 @@
-//! Detect the Codex CLI session running inside a pane, so a quit/relaunch cycle
-//! can bring it back — the same contract `claude_session` holds for Claude Code.
-//!
-//! Codex leaves no per-process file to read: a live session is only visible
-//! through the transcript it holds open, `~/.codex/sessions/<Y>/<M>/<D>/
-//! rollout-<timestamp>-<uuid>.jsonl`, whose name carries the id `codex resume`
-//! expects. So the scan walks the process table for `codex` processes, asks
-//! each one for its open files, and reads the id out of that path.
-//!
-//! Two consequences worth knowing. The scan is heavier than the Claude one (a
-//! `proc_name` per live process, then the file descriptors of the few that
-//! match), hence the shared cache below. And a session that has not written its
-//! first record yet has no transcript open, so it stays invisible for a moment.
+//! Detect Codex CLI conversations for pause and restore. Older clients hold
+//! their own rollout open. With a shared app server, match the pane's terminal
+//! title and the client's directory against the server's open conversations.
+//! The process and file scans run on the shared agent scan thread.
 
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
 
 
 /// How far up the process tree to look for the pane's shell.
 const MAX_ANCESTRY_DEPTH: usize = 3;
-
-/// The scan is re-run at most this often — same reason as in `claude_session`:
-/// a snapshot asks once per pane, and the foreground probe refreshes titles.
 
 /// Name `proc_name` reports for the CLI. Codex ships as a single binary, so
 /// unlike Claude Code (a version-numbered file) the name is stable.
@@ -37,8 +25,8 @@ pub struct Session {
 
 /// Codex 0.153.4 appends name changes to `session_index.jsonl`. File order,
 /// not `updated_at`, decides which name wins. Empty names clear an older name.
-/// Stream the index and retain only live sessions, never the full history.
-fn read_session_names(mut reader: impl BufRead, ids: &HashSet<&str>) -> HashMap<String, String> {
+/// Keep only matching entries, discarding a match on a later rename.
+fn read_session_names(mut reader: impl BufRead, keep: impl Fn(&str, &str) -> bool) -> HashMap<String, String> {
     #[derive(serde::Deserialize)]
     struct Entry {
         id: String,
@@ -55,35 +43,14 @@ fn read_session_names(mut reader: impl BufRead, ids: &HashSet<&str>) -> HashMap<
         }
         // A concurrently appended, incomplete line must not hide earlier names.
         let Ok(entry) = serde_json::from_slice::<Entry>(&line) else { continue };
-        if !ids.contains(entry.id.as_str()) {
-            continue;
-        }
         let name = entry.thread_name.trim();
-        if name.is_empty() {
+        if name.is_empty() || !keep(&entry.id, name) {
             names.remove(&entry.id);
         } else {
             names.insert(entry.id, name.to_string());
         }
     }
     names
-}
-
-fn attach_session_names(ids_by_pid: HashMap<u32, String>) -> HashMap<u32, Session> {
-    if ids_by_pid.is_empty() {
-        return HashMap::new();
-    }
-    // Detection above is scoped to ~/.codex/sessions; use the matching index.
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-    let names = std::fs::File::open(home.join(".codex/session_index.jsonl"))
-        .map(|file| {
-            let ids = ids_by_pid.values().map(String::as_str).collect();
-            read_session_names(BufReader::new(file), &ids)
-        })
-        .unwrap_or_default();
-    ids_by_pid.into_iter().map(|(pid, id)| {
-        let name = names.get(&id).cloned();
-        (pid, Session { id, name })
-    }).collect()
 }
 
 /// `PROC_PIDFDVNODEPATHINFO` — not in the `libc` crate, from `sys/proc_info.h`.
@@ -223,18 +190,125 @@ pub fn session_id_from_rollout(path: &str) -> Option<String> {
     }
 }
 
-/// Build a map of "ancestor PID → Codex session id" by walking the live
-/// processes named `codex` and reading the transcript each holds open.
-pub(crate) fn scan_pids(pids: &[u32]) -> HashMap<u32, Session> {
-    let mut map = HashMap::new();
-    let own_pid = std::process::id();
+/// The managed app server can hold many conversations, including subagents.
+/// Only its interactive rollouts are candidates for the terminal client.
+fn rollout_cwd(path: &Path, id: &str) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Header {
+        #[serde(rename = "type")]
+        kind: String,
+        payload: Metadata,
+    }
+    #[derive(serde::Deserialize)]
+    struct Metadata {
+        id: String,
+        cwd: String,
+        originator: String,
+        thread_source: String,
+    }
 
+    if !crate::ask::is_safe_question_id(id)
+        || !path.file_name()?.to_str()?.starts_with("rollout-")
+        || !path.is_file()
+    {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    // The first record includes instructions. Bound the read and deserialize
+    // only the fields needed to identify the conversation.
+    let mut line = Vec::new();
+    BufReader::new(file).take(512 * 1024).read_until(b'\n', &mut line).ok()?;
+    let header: Header = serde_json::from_slice(&line).ok()?;
+    let meta = header.payload;
+    (header.kind == "session_meta"
+        && meta.id == id
+        && meta.originator == "codex-tui"
+        && meta.thread_source == "user")
+        .then_some(meta.cwd)
+}
+
+/// Codex writes "<name> | <project>" to the terminal, sometimes with a
+/// leading status field. Never match just the tail of a conversation name.
+fn title_name<'a>(cwd: &str, title: &'a str) -> Option<&'a str> {
+    let (name, project) = title.rsplit_once(" | ")?;
+    if project != Path::new(cwd).file_name()?.to_str()? {
+        return None;
+    }
+    let name = name.strip_prefix("[ ! ] Action Required | ").unwrap_or(name);
+    (!name.is_empty()).then_some(name)
+}
+
+#[derive(Clone)]
+enum Client {
+    Direct(String),
+    Shared { cwd: String, resume: Option<String> },
+}
+
+#[derive(Default)]
+pub(crate) struct Scan {
+    clients: HashMap<u32, Client>,
+    // Only the server holds these files. Its own ancestors are never clients.
+    shared: HashMap<String, String>, // id → working directory
+    names: HashMap<String, String>,
+}
+
+impl Scan {
+    pub(crate) fn for_shell(&self, pid: u32, title: impl FnOnce() -> Option<String>) -> Option<Session> {
+        let id = match self.clients.get(&pid)? {
+            Client::Direct(id) => id,
+            Client::Shared { cwd, resume } => {
+                let title = title();
+                let name = title.as_deref().and_then(|t| title_name(cwd, t));
+                // A named conversation may have changed since launch (/resume).
+                // Never choose by file order, recency or directory alone.
+                if let Some(name) = name {
+                    let mut matches = self.shared.iter().filter(|(id, dir)| {
+                        *dir == cwd && self.names.get(*id).is_some_and(|n| n == name)
+                    });
+                    let (id, _) = matches.next()?;
+                    if matches.next().is_some() {
+                        return None;
+                    }
+                    id
+                } else {
+                    resume.as_ref().filter(|id| self.shared.contains_key(*id))?
+                }
+            }
+        };
+        Some(Session { id: id.clone(), name: self.names.get(id).cloned() })
+    }
+}
+
+/// Collect clients and daemon rollouts separately, regardless of process order.
+pub(crate) fn scan_pids(pids: &[u32]) -> Scan {
+    let mut scan = Scan::default();
+    let own_pid = std::process::id();
     for &pid in pids {
         if process_name(pid).as_deref() != Some(PROCESS_NAME) {
             continue;
         }
-        let Some(id) = open_files(pid).iter().find_map(|p| session_id_from_rollout(p)) else {
+        let argv = crate::pi_session::args_and_env_of(pid)
+            .map(|blob| crate::tazu_session::argv_in_blob(&blob))
+            .unwrap_or_default();
+        let paths = open_files(pid);
+        if argv.get(1).is_some_and(|arg| arg == "app-server") {
+            for path in &paths {
+                let Some(id) = session_id_from_rollout(path) else { continue };
+                if let Some(cwd) = rollout_cwd(Path::new(path), &id) {
+                    scan.shared.insert(id, cwd);
+                }
+            }
             continue;
+        }
+        let client = if let Some(id) = paths.iter().find_map(|p| session_id_from_rollout(p)) {
+            Client::Direct(id)
+        } else {
+            let Some(cwd) = crate::pi_session::cwd_of(pid) else { continue };
+            let resume = match argv.as_slice() {
+                [_, command, id, ..] if command == "resume" && crate::ask::is_safe_question_id(id) => Some(id.clone()),
+                _ => None,
+            };
+            Client::Shared { cwd, resume }
         };
         let mut current = pid;
         for _ in 0..MAX_ANCESTRY_DEPTH {
@@ -242,11 +316,63 @@ pub(crate) fn scan_pids(pids: &[u32]) -> HashMap<u32, Session> {
             if parent <= 1 || parent == own_pid {
                 break;
             }
-            map.insert(parent, id.clone());
+            scan.clients.insert(parent, client.clone());
             current = parent;
         }
     }
-    attach_session_names(map)
+    let direct = scan.clients.values().filter_map(|client| match client {
+        Client::Direct(id) => Some(id),
+        Client::Shared { .. } => None,
+    });
+    let ids: HashSet<_> = scan.shared.keys().chain(direct).map(String::as_str).collect();
+    if !ids.is_empty() {
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+        if let Ok(file) = std::fs::File::open(home.join(".codex/session_index.jsonl")) {
+            scan.names = read_session_names(BufReader::new(file), |id, _| ids.contains(id));
+        }
+    }
+    scan
+}
+
+/// Older snapshots kept only the command and OSC title. The index supplies
+/// possible ids, never a command. Confirm the full cwd against a local rollout
+/// in the date directory encoded by the UUIDv7 before accepting a unique hit.
+pub(crate) fn session_by_title(home: &Path, cwd: &str, title: &str) -> Option<String> {
+    let wanted = title_name(cwd, title)?;
+    let index = std::fs::File::open(home.join(".codex/session_index.jsonl")).ok()?;
+    let names = read_session_names(BufReader::new(index), |_, name| name == wanted);
+    let mut matched = None;
+    for id in names.into_keys() {
+        let Some(dir) = rollout_dir(home, &id) else { continue };
+        let Ok(entries) = std::fs::read_dir(dir) else { continue };
+        if entries.flatten().any(|entry| {
+            let path = entry.path();
+            session_id_from_rollout(&path.to_string_lossy()).as_ref() == Some(&id)
+                && rollout_cwd(&path, &id).as_deref() == Some(cwd)
+        }) {
+            if matched.is_some() {
+                return None;
+            }
+            matched = Some(id);
+        }
+    }
+    matched
+}
+
+pub(crate) fn rollout_dir(home: &Path, id: &str) -> Option<PathBuf> {
+    if !crate::ask::is_safe_question_id(id) || id.as_bytes()[14] != b'7' {
+        return None;
+    }
+    let timestamp = id.replace('-', "");
+    let secs = (u64::from_str_radix(timestamp.get(..12)?, 16).ok()? / 1000) as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&secs, &mut tm) }.is_null() {
+        return None;
+    }
+    Some(home.join(format!(
+        ".codex/sessions/{:04}/{:02}/{:02}",
+        tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday
+    )))
 }
 
 /// True if `id` is safe to splice into a command line — same guard, and same
@@ -281,7 +407,7 @@ mod tests {
             "{\"id\":\"a\",\"thread_name\":\"  renommé 🦀 ─  \",\"updated_at\":\"2026-09-05\"}\n",
             "{\"id\":\"closed\",\"thread_name\":\"do not retain\"}\n",
         );
-        let names = read_session_names(data.as_bytes(), &HashSet::from(["a", "b", "unnamed"]));
+        let names = read_session_names(data.as_bytes(), |id, _| matches!(id, "a" | "b" | "unnamed"));
         assert_eq!(names.len(), 2);
         assert_eq!(names.get("a").map(String::as_str), Some("renommé 🦀 ─"));
         assert_eq!(names.get("b").map(String::as_str), Some("other pane"));
@@ -294,10 +420,10 @@ mod tests {
             "{\"id\":\"a\",\"thread_name\":\"old\"}\n",
             "{\"id\":\"a\",\"thread_name\":\"  \\t\"}\n",
         );
-        let ids = HashSet::from(["a"]);
-        assert!(read_session_names(data.as_bytes(), &ids).is_empty());
+        let keep = |id: &str, _: &str| id == "a";
+        assert!(read_session_names(data.as_bytes(), keep).is_empty());
         let renamed = format!("{data}{{\"id\":\"a\",\"thread_name\":\"new\"}}\n");
-        assert_eq!(read_session_names(renamed.as_bytes(), &ids).get("a").unwrap(), "new");
+        assert_eq!(read_session_names(renamed.as_bytes(), keep).get("a").unwrap(), "new");
     }
 
     #[test]
@@ -309,12 +435,41 @@ mod tests {
             "{\"id\":\"a\",\"thread_name\":null}\n",
             "{\"id\":\"a\",\"thread_name\":\"unfinished",
         );
-        let ids = HashSet::from(["a"]);
-        assert_eq!(read_session_names(data.as_bytes(), &ids).get("a").unwrap(), "valid");
-        assert!(read_session_names(&b""[..], &ids).is_empty());
+        let keep = |id: &str, _: &str| id == "a";
+        assert_eq!(read_session_names(data.as_bytes(), keep).get("a").unwrap(), "valid");
+        assert!(read_session_names(&b""[..], keep).is_empty());
         let mut invalid_utf8 = b"\xff\n".to_vec();
         invalid_utf8.extend_from_slice(data.as_bytes());
-        assert_eq!(read_session_names(invalid_utf8.as_slice(), &ids).get("a").unwrap(), "valid");
+        assert_eq!(read_session_names(invalid_utf8.as_slice(), keep).get("a").unwrap(), "valid");
+    }
+
+    #[test]
+    fn direct_clients_need_no_title_and_shared_clients_require_a_unique_match() {
+        let mut scan = Scan::default();
+        scan.clients.insert(1, Client::Direct("first".into()));
+        scan.clients.insert(2, Client::Shared { cwd: "/work/app".into(), resume: None });
+        scan.clients.insert(3, Client::Shared { cwd: "/work/app".into(), resume: Some("first".into()) });
+        for (id, cwd, name) in [
+            ("first", "/work/app", "Parser"),
+            ("second", "/work/app", "Rendu 🦀"),
+            ("other", "/other/app", "Rendu 🦀"),
+        ] {
+            scan.shared.insert(id.into(), cwd.into());
+            scan.names.insert(id.into(), name.into());
+        }
+        assert_eq!(scan.for_shell(1, || panic!()).unwrap().id, "first");
+        assert!(scan.for_shell(2, || None).is_none());
+        assert!(scan.for_shell(2, || Some("Parser | other".into())).is_none());
+        assert!(scan.for_shell(2, || Some("Old Parser | app".into())).is_none());
+        assert_eq!(scan.for_shell(3, || None).unwrap().id, "first");
+        for pid in [2, 3] {
+            let session = scan.for_shell(pid, || Some("[ ! ] Action Required | Rendu 🦀 | app".into())).unwrap();
+            assert_eq!(session.id, "second");
+        }
+        scan.shared.insert("other".into(), "/work/app".into());
+        assert!(scan.for_shell(2, || Some("Rendu 🦀 | app".into())).is_none());
+        scan.shared.remove("first");
+        assert!(scan.for_shell(3, || None).is_none(), "a stale resume argument is insufficient");
     }
 
     #[test]
@@ -357,9 +512,14 @@ mod tests {
     fn finds_the_codex_sessions_running_right_now() {
         let t0 = std::time::Instant::now();
         let map = scan_pids(&crate::pi_session::live_pids());
-        println!("scan took {:?}, {} ancestor(s) mapped", t0.elapsed(), map.len());
-        for (pid, session) in &map {
-            println!("  pid {} → {}, named: {}", pid, session.id, session.name.is_some());
+        println!("scan took {:?}, {} client ancestors, {} shared sessions", t0.elapsed(), map.clients.len(), map.shared.len());
+        for (pid, client) in &map.clients {
+            if let Some(session) = map.for_shell(*pid, || None) {
+                println!("  pid {} → {}, named: {}", pid, session.id, session.name.is_some());
+            } else if let Client::Shared { cwd, .. } = client {
+                println!("  pid {} → {} named candidates in cwd", pid,
+                    map.shared.iter().filter(|(id, dir)| *dir == cwd && map.names.contains_key(*id)).count());
+            }
         }
     }
 }

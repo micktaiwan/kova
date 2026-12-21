@@ -206,15 +206,24 @@ impl KovaView {
         direction: SplitDirection,
         cwd: Option<&str>,
     ) -> Option<PaneId> {
-        let config = self.ivars().config.get()?;
+        self.split_at(self.ivars().config.get()?, anchor, direction, cwd, None)
+    }
 
-        let (tab_idx, anchor_vp, inherited_subject) = {
+    /// Keyboard and IPC splits follow the same insertion and sizing path.
+    pub(super) fn split_at(
+        &self,
+        config: &Config,
+        anchor: PaneId,
+        direction: SplitDirection,
+        cwd: Option<&str>,
+        command: Option<String>,
+    ) -> Option<PaneId> {
+        let (tab_idx, anchor_vp) = {
             let tabs = self.ivars().tabs.borrow();
             let idx = tabs.iter().position(|t| t.contains(anchor))?;
             let tab = &tabs[idx];
             let vp = tab.viewport_for_pane(anchor, self.panes_viewport_for_tab(tab))?;
-            let subject = tab.pane(anchor).and_then(|p| p.subject.clone());
-            (idx, vp, subject)
+            (idx, vp)
         };
 
         let half_vp = match direction {
@@ -242,18 +251,14 @@ impl KovaView {
             anchor, tab_idx, dir_name, cols, rows
         );
 
-        let mut new_pane = match Pane::spawn(cols, rows, config, cwd) {
+        let new_pane = match Pane::spawn(cols, rows, config, cwd) {
             Ok(p) => p,
             Err(e) => {
                 log::error!("failed to spawn pane for split: {}", e);
                 return None;
             }
         };
-        // Joins the subject of the pane it was split from, so it shows in that
-        // pane's box in Cmd+P (gathered there even when the new column does not
-        // land right after it) — the split itself is unchanged. A caller that
-        // asked for another box files it there afterwards.
-        new_pane.subject = inherited_subject;
+        new_pane.pending_command.set(command);
         let new_id = new_pane.id;
         let open_timer = new_pane.open_timer.clone();
 
@@ -269,14 +274,13 @@ impl KovaView {
                     let screen = self.drawable_viewport().width;
                     let min_w = self.min_split_width_px();
                     let old_virtual = tab.virtual_width(screen, min_w);
+                    // Grouping a multi-row column may put the new pane in a
+                    // different slot. Grow the column we actually inserted.
+                    let new_col_idx = tab.column_index_of(anchor)? + 1;
                     tab.insert_column_after(anchor, new_pane)?;
                     if old_virtual > screen {
-                        if let Some(new_col_idx) = tab.column_index_of(new_id) {
-                            // New pane is born at the same width as the pane it
-                            // was split from, so it doesn't look shrunk.
-                            let new_col_px = anchor_vp.width.max(min_w);
-                            tab.grow_virtual_for_scrolled_split(new_col_idx, old_virtual, new_col_px, screen);
-                        }
+                        let new_col_px = anchor_vp.width.max(min_w);
+                        tab.grow_virtual_for_scrolled_split(new_col_idx, old_virtual, new_col_px, screen);
                     }
                 }
                 SplitDirection::Vertical => {

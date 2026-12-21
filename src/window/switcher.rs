@@ -149,13 +149,8 @@ pub(super) enum OutlineItem {
 /// The order Cmd+P draws a tab in, from the tab's subjects and each pane's
 /// subject (`panes`, in the tab's order).
 ///
-/// Empty subjects come first, each a box of its own header. Then the panes in
-/// order, a pane without a subject exactly where it is; the first member of a
-/// subject met opens its box — header, then every member of that subject in
-/// order. The gestures keep a subject's members next to each other in the
-/// layout, but a split at the end or an IPC move can tear them apart: the
-/// list gathers them under the first one rather than drawing two boxes, and
-/// the panes on screen are left where they are.
+/// Empty subjects come first. The remaining rows follow the same grouping
+/// rule as the tab layout, including for a snapshot with scattered members.
 pub(super) fn subject_outline(subjects: &[String], panes: &[Option<String>]) -> Vec<OutlineItem> {
     let mut out = Vec::new();
     for name in subjects {
@@ -163,21 +158,15 @@ pub(super) fn subject_outline(subjects: &[String], panes: &[Option<String>]) -> 
             out.push(OutlineItem::Subject { name: name.clone(), empty: true });
         }
     }
-    let mut opened: Vec<&str> = Vec::new();
-    for (i, s) in panes.iter().enumerate() {
-        match s.as_deref() {
-            None => out.push(OutlineItem::Pane { index: i, subject: None, last: false }),
-            Some(name) if opened.contains(&name) => {}
-            Some(name) => {
-                opened.push(name);
-                out.push(OutlineItem::Subject { name: name.to_string(), empty: false });
-                let members: Vec<usize> =
-                    (i..panes.len()).filter(|&j| panes[j].as_deref() == Some(name)).collect();
-                let n = members.len();
-                for (k, index) in members.into_iter().enumerate() {
-                    out.push(OutlineItem::Pane { index, subject: Some(name.to_string()), last: k + 1 == n });
-                }
-            }
+    let order = crate::pane::subject_order(panes.iter().map(Option::as_deref));
+    for group in order.chunk_by(|&a, &b| panes[a].is_some() && panes[a] == panes[b]) {
+        let subject = &panes[group[0]];
+        if let Some(name) = subject {
+            out.push(OutlineItem::Subject { name: name.clone(), empty: false });
+        }
+        for &index in group {
+            let last = subject.is_some() && Some(&index) == group.last();
+            out.push(OutlineItem::Pane { index, subject: subject.clone(), last });
         }
     }
     out
@@ -305,6 +294,8 @@ pub(super) fn file_under_subject(tab: &mut Tab, pane_id: PaneId, name: &str) -> 
     let created = tab.add_subject(name);
     tab.pane_mut(pane_id)?.subject = Some(name.to_string());
     gather_into_subject(tab, name, &[pane_id]);
+    // Filing the middle pane of a group under a new name can split the old group.
+    tab.group_subjects();
     Some(created)
 }
 
@@ -2309,12 +2300,15 @@ impl KovaView {
             return;
         };
         {
-            // Filed after the split, not by it: an empty box is opened next to
-            // the tab's focused pane, which may sit in another subject, and the
-            // new pane belongs in the box that was asked for.
+            // An empty box can open next to a pane in a different subject.
+            // Override the inherited subject and reveal the final position.
             let mut tabs = self.ivars().tabs.borrow_mut();
             if let Some(tab) = tabs.iter_mut().find(|t| t.contains(new_id)) {
-                file_under_subject(tab, new_id, &name);
+                if tab.pane(new_id).and_then(|p| p.subject.as_deref()) != Some(name.as_str()) {
+                    file_under_subject(tab, new_id, &name);
+                    self.scroll_to_reveal_pane(tab, new_id, self.drawable_viewport().width);
+                    self.request_resize_all_panes();
+                }
             }
         }
         log::info!("Cmd+P: new pane {} in subject {:?}", new_id, name);
@@ -3243,6 +3237,13 @@ mod tests {
     }
 
     #[test]
+    fn interleaved_boxes_keep_first_occurrence_and_member_order() {
+        let panes = subs(&[Some("b"), None, None, Some("b"), Some("a"), None, Some("a"), Some("b")]);
+        let outline = subject_outline(&names(&["idle", "a", "b"]), &panes);
+        assert_eq!(outline_spec(&outline), ["[idle]", "[b", "-0", "-3", "-7]", "1", "2", "[a", "-4", "-6]", "5"]);
+    }
+
+    #[test]
     fn subject_rows_insert_the_headers_and_tag_each_member() {
         let rows = switcher_grid(&["...."]).remove(0);
         let panes = subs(&[None, Some("a"), Some("a"), None]);
@@ -3395,6 +3396,19 @@ mod tests {
         assert_eq!(order, vec![(ic, auth()), (ia, None), (ib, None)]);
         assert_eq!(take_out_of_subject(&mut tab, ic), Some(false), "the last member stays put");
         assert_eq!(tab.subjects, ["auth"], "the subject stays, empty");
+    }
+
+    #[test]
+    fn refiling_the_middle_member_under_a_new_name_leaves_the_old_group_together() {
+        let panes: Vec<_> = (0..3).map(|_| Pane::capture(10, 2).0).collect();
+        let ids: Vec<_> = panes.iter().map(|p| p.id).collect();
+        let mut tab = Tab::with_columns(panes.into_iter().map(|p| vec![p]).collect());
+        for &id in &ids {
+            file_under_subject(&mut tab, id, "api");
+        }
+        file_under_subject(&mut tab, ids[1], "docs");
+        let order: Vec<_> = tab.pane_subjects().into_iter().map(|(id, _)| id).collect();
+        assert_eq!(order, [ids[0], ids[2], ids[1]]);
     }
 
     #[test]

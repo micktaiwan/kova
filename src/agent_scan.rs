@@ -21,7 +21,7 @@ const SCAN_INTERVAL: Duration = Duration::from_secs(1);
 /// "Ancestor pid → session" for each process-scanning agent.
 #[derive(Default)]
 pub struct Snapshot {
-    pub codex: HashMap<u32, crate::codex_session::Session>,
+    pub codex: crate::codex_session::Scan,
     pub omp: HashMap<u32, crate::omp_session::Session>,
     pub tazu: HashMap<u32, crate::tazu_session::Session>,
     pub pi: HashMap<u32, crate::pi_session::Session>,

@@ -68,6 +68,14 @@ struct DragTabState {
     dragging: bool,
 }
 
+/// Only the pane that received the press owns the drag and release, even
+/// across a focus change. A closed pane leaves no target.
+fn drag_target(tabs: &[Tab], active: usize, id: PaneId) -> Option<(&Tab, &Pane)> {
+    tabs.get(active).into_iter().chain(tabs.iter()).find_map(|tab| {
+        tab.pane(id).map(|pane| (tab, pane))
+    })
+}
+
 pub struct KovaViewIvars {
     renderer: OnceCell<Arc<parking_lot::RwLock<Renderer>>>,
     tabs: RefCell<Vec<Tab>>,
@@ -93,6 +101,7 @@ pub struct KovaViewIvars {
     last_focused: Cell<bool>,
     config: OnceCell<Config>,
     keybindings: OnceCell<Keybindings>,
+    drag_pane: Cell<Option<PaneId>>,
     drag_separator: Cell<Option<SeparatorDrag>>,
     drag_dock: Cell<Option<DockDrag>>,
     filter: RefCell<Option<FilterState>>,
@@ -667,6 +676,8 @@ define_class!(
 
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
+            self.ivars().input.end_drag();
+            self.ivars().drag_pane.set(None);
             let (px, py) = self.event_to_pixel(event);
 
             // The search palette covers the window: a click there never
@@ -779,6 +790,7 @@ define_class!(
                 }
                 // Reported to the app, or starts a selection
                 if let Some(cell) = self.cell_size() {
+                    self.ivars().drag_pane.set(Some(pane.id));
                     self.ivars().input.mouse(self, event, MouseAction::Press, pane, self.pane_origin(&vp), cell);
                 }
             }
@@ -851,17 +863,8 @@ define_class!(
                 return;
             }
 
-            // Drag continues on the focused pane (set by mouseDown): reported
-            // to the app, or extends the selection
-            if let Some(pane) = self.focused_pane() {
-                let vp = {
-                    let tabs = self.ivars().tabs.borrow();
-                    let idx = self.ivars().active_tab.get();
-                    tabs.get(idx).and_then(|t| t.viewport_for_pane(pane.id, self.panes_viewport_for_tab(t)))
-                };
-                if let (Some(vp), Some(cell)) = (vp, self.cell_size()) {
-                    self.ivars().input.mouse(self, event, MouseAction::Drag, pane, self.pane_origin(&vp), cell);
-                }
+            if let Some(id) = self.ivars().drag_pane.get() {
+                self.terminal_drag(id, event, MouseAction::Drag);
             }
         }
 
@@ -884,18 +887,8 @@ define_class!(
                 self.update_pointer_cursor(event);
                 return;
             }
-            // Reported to the app under the pointer, if it asked
-            if let Some((pane, vp)) = self.pane_at_event(event) {
-                if let Some(cell) = self.cell_size() {
-                    let result = self.ivars().input.mouse(self, event, MouseAction::Release, pane, self.pane_origin(&vp), cell);
-                    if result == MouseResult::Reported {
-                        return;
-                    }
-                }
-            }
-            // Otherwise the focused pane's selection ends and is copied
-            if let Some(pane) = self.focused_pane() {
-                self.ivars().input.finish_selection(pane);
+            if let Some(id) = self.ivars().drag_pane.take() {
+                self.terminal_drag(id, event, MouseAction::Release);
             }
         }
 
@@ -1027,6 +1020,7 @@ impl KovaView {
             offscreen_resize_stale: Cell::new(None),
             last_focused: Cell::new(true),
             config: OnceCell::new(),
+            drag_pane: Cell::new(None),
             drag_separator: Cell::new(None),
             drag_dock: Cell::new(None),
             filter: RefCell::new(None),
@@ -1236,6 +1230,18 @@ impl KovaView {
             .borrow_mut()
             .schedule_restore(pane_id);
         self.set_pane_flash(pane_id, 20, None);
+    }
+
+    fn terminal_drag(&self, id: PaneId, event: &NSEvent, action: MouseAction) {
+        let ivars = self.ivars();
+        let tabs = ivars.tabs.borrow();
+        let Some((tab, pane)) = drag_target(&tabs, ivars.active_tab.get(), id) else { return };
+        let Some(vp) = tab.viewport_for_pane(id, self.panes_viewport_for_tab(tab)) else { return };
+        let Some(cell) = self.cell_size() else { return };
+        let result = ivars.input.mouse(self, event, action, pane, self.pane_origin(&vp), cell);
+        if action == MouseAction::Release && result != MouseResult::Reported {
+            ivars.input.finish_selection(pane);
+        }
     }
 
     fn focused_pane(&self) -> Option<&Pane> {
@@ -2415,6 +2421,22 @@ fn separator_axis_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drag_stays_with_the_pressed_pane_across_focus_changes_or_ends_if_closed() {
+        let (source, _src) = Pane::capture(20, 2);
+        let id = source.id;
+        let (other, _other) = Pane::capture(20, 2);
+        let (third, _third) = Pane::capture(20, 2);
+        let mut tabs = vec![
+            Tab::with_columns(vec![vec![other], vec![source]]),
+            Tab::with_columns(vec![vec![third]]),
+        ];
+        assert_eq!(drag_target(&tabs, 0, id).unwrap().1.id, id);
+        assert_eq!(drag_target(&tabs, 1, id).unwrap().1.id, id);
+        tabs.remove(0);
+        assert!(drag_target(&tabs, 0, id).is_none());
+    }
 
     fn sep(pos: f32, column: bool) -> crate::pane::SeparatorInfo {
         crate::pane::SeparatorInfo {

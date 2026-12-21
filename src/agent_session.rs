@@ -76,12 +76,13 @@ pub struct AgentSession {
     pub background_shells: bool,
 }
 
-/// The agent session running under `shell_pid`, if any.
+/// The agent session running under `shell_pid`, if any. Read the terminal
+/// title only for a Codex client that needs it to identify its conversation.
 ///
 /// Claude is asked first: its lookup is a small directory read, where the Codex
 /// and Pi ones walk the process table. A pane runs one agent at a time, so the
 /// scans after it only happen for panes that are not Claude.
-pub fn for_shell(shell_pid: u32) -> Option<AgentSession> {
+pub fn for_shell(shell_pid: u32, title: impl FnOnce() -> Option<String>) -> Option<AgentSession> {
     if let Some(s) = crate::claude_session::session_for_shell(shell_pid) {
         return Some(AgentSession {
             agent: Agent::Claude,
@@ -100,7 +101,7 @@ pub fn for_shell(shell_pid: u32) -> Option<AgentSession> {
     // one that closed it keep claiming it: their processes under the shell
     // are read directly, once for both probes, when the scan says nothing.
     let mut descendants: Option<Vec<(u32, Vec<u8>)>> = None;
-    if let Some(s) = scan.codex.get(&shell_pid).cloned() {
+    if let Some(s) = scan.codex.for_shell(shell_pid, title) {
         return Some(AgentSession {
             agent: Agent::Codex,
             pid: None,
@@ -227,10 +228,11 @@ mod live_probe {
     /// Measures the real path on a live pane: the status bar's signal, as Kova
     /// reads it from the session registry. Needs a pane's shell pid.
     #[test]
-    #[ignore = "needs KOVA_SHELL_PID, the shell of a pane running Claude Code"]
+    #[ignore = "needs KOVA_SHELL_PID and, for shared Codex, KOVA_PROBE_TITLE"]
     fn prints_what_a_live_pane_reports() {
         let pid: u32 = std::env::var("KOVA_SHELL_PID").unwrap().parse().unwrap();
-        let session = super::for_shell(pid).expect("an agent session under this shell");
+        let session = super::for_shell(pid, || std::env::var("KOVA_PROBE_TITLE").ok())
+            .expect("an agent session under this shell");
         println!("agent={:?} background_shells={}", session.agent, session.background_shells);
     }
 
@@ -253,7 +255,7 @@ mod live_probe {
             // costs the main thread is the snapshot read and the probes.
             let t = std::time::Instant::now();
             for &s in &shells {
-                let _ = super::for_shell(s);
+                let _ = super::for_shell(s, || None);
             }
             let e = t.elapsed();
             total += e;

@@ -586,7 +586,7 @@ impl Surface {
     /// a cached scan of `~/.claude/sessions/`, then of the process table for
     /// Codex.
     pub fn refresh_agent_session(&self) {
-        self.set_agent_session(crate::agent_session::for_shell(self.pty.pid()));
+        self.set_agent_session(crate::agent_session::for_shell(self.pty.pid(), || self.osc_title()));
     }
 
     /// Store what the probe found, remembering a Claude conversation's id in
@@ -1688,6 +1688,29 @@ mod tests {
         assert!(!surface.is_paused());
         surface.inject_pending_command();
         assert_eq!(drain(&reader), b"claude --resume abc\r", "resumed: typed and run");
+    }
+
+    #[test]
+    fn focus_runs_the_auto_paused_codex_conversation_once() {
+        use crate::agent_session::Agent;
+        use crate::input::tests::drain;
+        let (surface, reader) = super::Surface::capture(80, 24);
+        let id = "01a07651-015e-78a3-97f2-2eaf0f0cd663";
+        let line = crate::agent_session::resume_command(Agent::Codex, id, Some("codex"), None).unwrap();
+        let runs = crate::session::is_plain_command(&line);
+        surface.pending_command.set(Some(line));
+        surface.sleep_until_shown(crate::session::SavedAgentSession {
+            agent: Agent::Codex, id: id.into(), config_dir: None, via_launcher: false,
+        });
+        surface.set_paused(None, runs, true);
+        surface.inject_pending_command();
+        assert!(drain(&reader).is_empty());
+        assert!(surface.resume_if_auto_paused());
+        surface.inject_pending_command();
+        assert_eq!(drain(&reader), format!("codex resume {id}\r").as_bytes());
+        assert!(!surface.resume_if_auto_paused());
+        surface.inject_pending_command();
+        assert!(drain(&reader).is_empty());
     }
 
     #[test]

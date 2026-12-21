@@ -630,7 +630,15 @@ impl Surface {
         {
             let term = self.terminal.read();
             if term.mouse_mode >= min_mode && term.sgr_mouse {
-                let at = term.sgr_cell_at(ev.x, ev.y, cell_w, cell_h);
+                // A drag can end above the grid or in the left padding. A
+                // missing release leaves a TUI scrolling its selection forever.
+                let at = term.sgr_cell_at(ev.x, ev.y, cell_w, cell_h).or_else(|| {
+                    if ev.action != MouseAction::Release {
+                        return None;
+                    }
+                    let y = ev.y.max((term.y_offset_rows() as f32 + 0.5) * cell_h);
+                    term.sgr_cell_at(ev.x.max(0.0), y, cell_w, cell_h)
+                });
                 drop(term);
                 if let Some((col, row)) = at {
                     let mods = mouse_modifiers(ev.mods.shift, ev.mods.option, ev.mods.ctrl);
@@ -716,6 +724,7 @@ impl Surface {
         if mouse_mode >= 1000 && sgr {
             let at = self.terminal.read().sgr_cell_at(ev.x, ev.y, cell.0, cell.1);
             if let Some((col, row)) = at {
+                log::debug!("SCROLL-SGR tab={} pane={} lines={} precise={}", log_tab, self.id, lines, ev.precise);
                 // Each discrete line = one scroll event
                 let (button, count) = wheel_reports(lines);
                 let mods = mouse_modifiers(ev.mods.shift, ev.mods.option, ev.mods.ctrl);
@@ -1421,6 +1430,27 @@ pub(crate) mod tests {
         let off = MouseEvent { x: -1.0, ..mouse(MouseAction::Press, 0.0, 0.0, 1) };
         assert_eq!(s.mouse(&off, CELL), MouseResult::Reported, "still the app's, even off the grid");
         assert_eq!(drain(&reader), b"");
+    }
+
+    #[test]
+    fn releasing_above_or_left_of_a_mouse_tracking_pane_ends_the_drag() {
+        let (s, reader) = surface(20, 2, &["first", "second"]);
+        {
+            let mut t = s.terminal.write();
+            t.mouse_mode = 1003;
+            t.sgr_mouse = true;
+        }
+        for (x, y, expected) in [
+            (4.0, -1.0, "\x1b[<0;5;1m"),
+            (-3.0, 1.0, "\x1b[<0;1;2m"),
+            (30.0, 3.0, "\x1b[<0;20;2m"),
+        ] {
+            s.mouse(&mouse(MouseAction::Press, 2.0, 1.0, 1), CELL);
+            s.mouse(&mouse(MouseAction::Drag, 4.0, 0.0, 0), CELL);
+            assert_eq!(drain(&reader), b"\x1b[<0;3;2M\x1b[<32;5;1M");
+            s.mouse(&mouse(MouseAction::Release, x, y, 0), CELL);
+            assert_eq!(drain(&reader), expected.as_bytes());
+        }
     }
 
     #[test]

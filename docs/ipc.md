@@ -73,6 +73,7 @@ command do something else.
 
 - `direction` defaults to `horizontal`.
 - `cwd` falls back to the focused pane's CWD.
+- Both directions inherit the focused pane's subject, even with an explicit `cwd`. Splitting an unfiled pane leaves the new pane unfiled.
 - If `command` is provided, the new shell **types it at its prompt without pressing Enter**, once the shell is ready: the line waits for review (this is what `ask` relies on to leave a `--resume` line on screen). Send `{"cmd":"send-keys","pane_id":N,"text":"\n"}` to run it. An Enter sent before the line appears would reach the shell first.
 
 Response: `{ "data": { "pane_id": <new-id> } }`
@@ -170,6 +171,8 @@ Response: `{ "data": [ { ... }, ... ] }` where each entry has:
 A Pi conversation's name is the title Pi itself shows for it in `/resume`: the latest `/name` (`session_info` entry in its transcript), and failing that the first thing the user typed — `session.name ?? session.firstMessage`, exactly the rule Pi's session picker applies. Kova reads it from the same file it already found for the id, and only ever the bytes appended since last time.
 
 Codex names come from `~/.codex/session_index.jsonl`, joined by session id to the live process detection. The last valid entry for an id wins; a blank name clears it. Reads share the detection's one-second cache, and missing or malformed entries leave the normal title fallback available. Unlike Claude's session files, this index does not distinguish automatic names from explicit `/rename` names: Kova displays the latest persisted name in both cases.
+
+A standalone Codex client holds its own transcript open. When a shared `codex app-server` holds the transcripts, Kova matches the terminal title (`<name> | <project>`) and the client's full working directory to a single open user conversation. Without that title, a `codex resume <id>` client can still identify its open thread. On launch, a pane saved with only the command `codex` can recover its conversation from the saved title, the index and the transcript header in `~/.codex/sessions/`. Ambiguous matches and threads already claimed by another pane are skipped.
 
 Pi keeps no file of its own to read: neither a per-process file like Claude's nor an open transcript like Codex's. Its conversations live in `~/.pi/agent/sessions/--<cwd>--/<created>_<id>.jsonl`, named after the moment they were created, so Kova ties a `pi` process to a conversation by that process's working directory and start time. A `pi` that resumed an older conversation matches no start time: the environment of one of its running commands carries `PI_SESSION_ID`, which pins that pane for the rest of its life, and without such a hit the file written most recently in that directory is taken instead — which cannot tell apart two panes resuming conversations of the same directory. When a snapshot hands two panes the same id, the session file drops it for both rather than reopen one pane on the other's transcript. A `pi` started with `--no-session` or pointed elsewhere with `--session-dir` / `PI_CODING_AGENT_SESSION_DIR` is not detected at all, and its pane keeps its last command.
 
@@ -859,8 +862,10 @@ Response: `{ "ok": true }`.
 
 Both panes must be in the same tab.
 
-- **Same column** → swap the two panes within their column (other panes unaffected).
-- **Different columns** → swap the two **whole columns** (any other panes in those columns swap with them). Matches the `Cmd+Shift+Left/Right` keyboard semantic. To move a single pane across a multi-pane column, use [reparent semantics] on the keyboard side instead.
+- **Same column** swaps the two panes within their column.
+- **Different columns** swaps whole columns, like `Cmd+Shift+Left/Right`. Adjacent columns linked by a subject move together when swapped with an outside column. Within that group, the two selected columns swap individually.
+
+After either operation Kova regroups any separated members in the order shown in `Cmd+P`.
 
 Response: `{ "ok": true }`.
 
@@ -907,7 +912,9 @@ Response: `{ "ok": true }`.
 { "cmd": "list-subjects" }
 ```
 
-A subject is a named group of panes inside one tab, drawn in `Cmd+P` as a box under its name. It belongs to its tab: the same name in two tabs is two subjects. Response: one entry per subject, tab by tab, each tab's in the order `Cmd+P` draws the boxes (empty subjects first, then each where its first member sits):
+A subject is a named group of panes inside one tab, drawn in `Cmd+P` as a box under its name. The same name in two tabs identifies two subjects. Each subject's panes are consecutive in the layout and in `list-panes`, in column then row order. When restoring an older layout, Kova gathers separated members at the first member's position, preserving their relative order and subject assignments.
+
+The response lists one entry per subject, tab by tab, in the order `Cmd+P` draws the boxes. Empty subjects come first, followed by each occupied box where its first member sits.
 
 ```json
 { "ok": true, "data": [

@@ -378,74 +378,9 @@ impl KovaView {
         cwd: Option<&str>,
         command: Option<String>,
     ) -> Option<PaneId> {
-        let (focused_id, current_vp) = {
-            let tabs = self.ivars().tabs.borrow();
-            let idx = self.ivars().active_tab.get();
-            let tab = tabs.get(idx)?;
-            let fid = tab.focused_pane;
-            let vp = tab.viewport_for_pane(fid, self.panes_viewport_for_tab(tab))?;
-            (fid, vp)
-        };
-
-        let half_vp = match direction {
-            SplitDirection::Horizontal => PaneViewport {
-                x: current_vp.x,
-                y: current_vp.y,
-                width: current_vp.width / 2.0,
-                height: current_vp.height,
-            },
-            SplitDirection::Vertical => PaneViewport {
-                x: current_vp.x,
-                y: current_vp.y,
-                width: current_vp.width,
-                height: current_vp.height / 2.0,
-            },
-        };
-        let (cols, rows) = self.viewport_to_grid(&half_vp);
-
-        let new_pane = match Pane::spawn(cols, rows, config, cwd) {
-            Ok(p) => p,
-            Err(e) => {
-                log::error!("IPC split: failed to spawn pane: {}", e);
-                return None;
-            }
-        };
-
-        // If a command was provided, set it as pending (will be injected once shell is ready)
-        if let Some(cmd) = command {
-            new_pane.pending_command.set(Some(cmd));
-        }
-
-        let new_id = new_pane.id;
-        let open_timer = new_pane.open_timer.clone();
-
-        let mut tabs = self.ivars().tabs.borrow_mut();
-        let idx = self.ivars().active_tab.get();
-        if let Some(tab) = tabs.get_mut(idx) {
-            match direction {
-                SplitDirection::Horizontal => {
-                    let screen = self.drawable_viewport().width;
-                    let min_w = self.min_split_width_px();
-                    let old_virtual = tab.virtual_width(screen, min_w);
-                    tab.insert_column_after_focused(new_pane);
-                    if old_virtual > screen {
-                        if let Some(new_col_idx) = tab.column_index_of(new_id) {
-                            let new_col_px = current_vp.width.max(min_w);
-                            tab.grow_virtual_for_scrolled_split(new_col_idx, old_virtual, new_col_px, screen);
-                        }
-                    }
-                }
-                SplitDirection::Vertical => {
-                    tab.vsplit_at_pane(focused_id, new_pane);
-                }
-            }
-            tab.focused_pane = new_id;
-            self.scroll_to_reveal_pane(tab, new_id, self.drawable_viewport().width);
-        }
-        drop(tabs);
-
-        open_timer.mark_inserted(new_id);
-        self.resize_all_panes();
+        let anchor = self.focused_pane()?.id;
+        let new_id = self.split_at(config, anchor, direction, cwd, command)?;
+        self.refresh_open_pane_switcher();
         log::info!("IPC: split created pane {}", new_id);
         Some(new_id)
     }
@@ -985,6 +920,7 @@ impl KovaView {
         }
         drop(tabs);
         self.resize_all_panes();
+        self.refresh_open_pane_switcher();
         log::info!("IPC: swapped panes {} and {}", pane_id_a, pane_id_b);
         IpcSwapPaneResult::Swapped
     }
@@ -1233,6 +1169,30 @@ mod tests {
             }
         }
         (p, fd)
+    }
+
+    #[test]
+    fn split_keeps_list_panes_in_the_same_order_as_the_subject_box() {
+        let (mut a, _fa) = pane("");
+        let (mut b, _fb) = pane("");
+        let (other, _fo) = pane("");
+        let (new, _fn) = pane("");
+        a.subject = Some("api".into());
+        b.subject = a.subject.clone();
+        let (left, right, outside, inserted) = (a.id, b.id, other.id, new.id);
+        let mut tab = Tab::with_columns(vec![vec![a], vec![b], vec![other]]);
+        tab.heal_subjects();
+        tab.insert_column_after(left, new).unwrap();
+        let tabs = [tab];
+        let mut panes = Vec::new();
+        let mut subjects = Vec::new();
+        collect_panes_in(&tabs, 0, 0, true, &mut panes);
+        collect_subjects_in(&tabs, 0, &mut subjects);
+        let ids: Vec<_> = panes.iter().map(|p| &p["id"]).collect();
+        assert_eq!(serde_json::json!(ids), serde_json::json!([left, inserted, right, outside]));
+        assert_eq!(panes[1]["subject"], "api");
+        assert!(panes[3]["subject"].is_null());
+        assert_eq!(subjects[0]["pane_ids"], serde_json::json!([left, inserted, right]));
     }
 
     #[test]

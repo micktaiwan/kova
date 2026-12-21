@@ -245,19 +245,21 @@ fn session_path() -> PathBuf {
 /// which agent conversation it held.
 ///
 /// The conversation is read off the live process, so this must run while the
-/// pane's children are alive: Claude Code deletes its session file on exit, and
-/// a dead Codex no longer holds its transcript open — unreadable once the PTY
-/// is reaped. `will_terminate` saves before `shutdown_all` for the app, and the
+/// pane's children are alive: Claude Code deletes its session file on exit,
+/// and a Codex client can no longer be tied to the shell after it exits.
+/// `will_terminate` saves before `shutdown_all` for the app, and the
 /// closed-pane undo records a pane before it is removed for the same reason.
 pub fn saved_pane(p: &Pane) -> SavedPane {
+    let title = p.osc_title();
+    let live = crate::agent_session::for_shell(p.pty.pid(), || title.clone());
     SavedPane {
         cwd: p.cwd(),
         last_command: p.last_command(),
         custom_title: p.custom_title.clone(),
         minimized: p.minimized,
-        title: p.osc_title(),
+        title,
         claude_session: None,
-        agent_session: session_to_save(crate::agent_session::for_shell(p.pty.pid()), p.unregistered_session()),
+        agent_session: session_to_save(live, p.unregistered_session()),
         subject: p.subject.clone(),
         paused: p.is_paused().then(|| SavedPause { title: p.paused_title(), auto: p.is_auto_paused() }),
         uid: Some(p.ensure_uid()),
@@ -1165,22 +1167,18 @@ fn panes_mut(session: &mut Session) -> impl Iterator<Item = &mut SavedPane> {
 
 /// Name the conversation of every pane the snapshot left without one.
 ///
-/// The agent of a pane is named at snapshot time by looking at the processes
-/// alive in it. When that lookup cannot see the agent — a Kova built before the
-/// agent was known, a probe that missed at that instant — the pane is saved with
-/// its last command alone, and `omp` on its own is a *fresh* conversation on
-/// restore: the user comes back to an empty pane and reads it as lost, while the
-/// old transcript sits untouched on disk.
-///
-/// The pane does keep the title its agent wrote, though, and an omp transcript
-/// carries its own (see `omp_session::session_by_title`), so the conversation is
-/// recoverable with no process alive. Two guards keep that honest: the last
-/// command in the pane must still be that very agent's (a pane where the agent
-/// was quit and another command typed holds a stale title, and keeps its last
-/// command), and the match must be unique.
+/// A bare `codex` or `omp` starts a fresh conversation. The saved terminal
+/// title can recover an older snapshot whose probe missed the live agent.
+/// Require the agent's own command and a unique title in the same directory.
 fn recover_agent_sessions_by_title(session: &mut Session, home: &Path) {
+    use crate::agent_session::Agent;
+    // None reserves an id that was explicitly saved or has competing claims.
+    let mut codex = std::collections::HashMap::<String, Option<&mut SavedPane>>::new();
     for pane in panes_mut(session) {
-        if pane.agent_session.is_some() {
+        if let Some(saved) = &pane.agent_session {
+            if saved.agent == Agent::Codex {
+                codex.insert(saved.id.clone(), None);
+            }
             continue;
         }
         let (Some(cwd), Some(title)) = (pane.cwd.as_deref(), pane.title.as_deref()) else {
@@ -1189,6 +1187,12 @@ fn recover_agent_sessions_by_title(session: &mut Session, home: &Path) {
         let Some(command) = pane.last_command.as_deref() else {
             continue;
         };
+        if command.trim() == "codex" && pane.claude_session.is_none() {
+            if let Some(id) = crate::codex_session::session_by_title(home, cwd, title) {
+                codex.entry(id).and_modify(|slot| *slot = None).or_insert(Some(pane));
+            }
+            continue;
+        }
         if !crate::omp_session::is_omp_invocation(command) {
             continue;
         }
@@ -1202,6 +1206,13 @@ fn recover_agent_sessions_by_title(session: &mut Session, home: &Path) {
             config_dir: None,
             via_launcher: false,
         });
+    }
+    for (id, pane) in codex {
+        if let Some(pane) = pane {
+            pane.agent_session = Some(SavedAgentSession {
+                agent: Agent::Codex, id, config_dir: None, via_launcher: false,
+            });
+        }
     }
     drop_shared_recovered_sessions(session);
 }
@@ -1504,6 +1515,56 @@ mod tests {
         // And the recovered pane resumes on its own at launch.
         assert!(runs_on_launch(panes[0]));
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_bare_codex_snapshot_resumes_only_a_unique_verified_conversation() {
+        let home = std::env::temp_dir().join(format!("kova-codex-{}", crate::ask::new_question_id()));
+        let id = "01a07651-015e-78a3-97f2-2eaf0f0cd663";
+        let second = "01a07651-015e-78a3-97f2-2eaf0f0cd664";
+        let dir = crate::codex_session::rollout_dir(&home, id).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let index = home.join(".codex/session_index.jsonl");
+        let entry = |id: &str| serde_json::json!({"id": id, "thread_name": "Fix parser"}).to_string();
+        std::fs::write(&index, format!("{}\n{}\n", entry(id), entry(second))).unwrap();
+        let write = |id: &str, cwd: &str, source: &str| {
+            let header = serde_json::json!({"type": "session_meta", "payload": {
+                "id": id, "cwd": cwd, "originator": "codex-tui", "thread_source": source,
+            }});
+            let path = dir.join(format!("rollout-2026-09-06T12-43-35-{id}.jsonl"));
+            std::fs::write(path, format!("{header}\n")).unwrap();
+        };
+        let restore = |panes| {
+            let mut session = Session { version: SESSION_VERSION, windows: vec![window_with(panes)] };
+            recover_agent_sessions_by_title(&mut session, &home);
+            session
+        };
+        let mut bare = pane("/work/app");
+        bare.title = Some("Fix parser | app".into());
+        bare.last_command = Some("codex".into());
+        let mut stale = bare.clone();
+        stale.last_command = Some("codex && echo done".into());
+        write(id, "/work/app", "user");
+        write(second, "/other/app", "user");
+        let saved = restore(vec![bare.clone(), stale]);
+        let panes = panes_of(&saved);
+        assert_eq!(reopen_line(panes[0]), (Some(format!("codex resume {id}")), true));
+        assert!(!runs_on_launch(panes[1]));
+        let claimed = restore(vec![bare.clone(), panes[0].clone()]);
+        assert!(!runs_on_launch(panes_of(&claimed)[0]));
+        assert!(runs_on_launch(panes_of(&claimed)[1]));
+        let twice = restore(vec![bare.clone(), bare.clone()]);
+        assert!(panes_of(&twice).iter().all(|p| !runs_on_launch(p)));
+
+        write(second, "/work/app", "user");
+        let ambiguous = restore(vec![bare.clone()]);
+        assert_eq!(reopen_line(panes_of(&ambiguous)[0]), (Some("codex".into()), false));
+        write(second, "/work/app", "subagent");
+        assert!(runs_on_launch(panes_of(&restore(vec![bare.clone()]))[0]));
+        let renamed = serde_json::json!({"id": id, "thread_name": "New title"});
+        std::fs::write(&index, format!("{}\n{renamed}\n{}\n", entry(id), entry("bad\nid"))).unwrap();
+        assert!(!runs_on_launch(panes_of(&restore(vec![bare]))[0]));
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]

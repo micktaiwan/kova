@@ -690,17 +690,20 @@ impl KovaView {
     /// Keep a selection growing while the pointer is held past a pane's edge.
     fn extend_drag_selection(&self) {
         let ivars = self.ivars();
-        {
-            let speed = ivars.input.autoscroll_speed();
-            if speed != 0 {
-                let tabs = ivars.tabs.borrow();
-                let idx = ivars.active_tab.get();
-                if let Some(tab) = tabs.get(idx) {
-                    if let Some(pane) = tab.pane(tab.focused_pane) {
-                        pane.autoscroll_selection(speed);
-                    }
-                }
-            }
+        let speed = ivars.input.autoscroll_speed();
+        if speed == 0 {
+            return;
+        }
+        // A release intercepted by another view must not keep the timer
+        // scrolling a local selection after the button is up.
+        if NSEvent::pressedMouseButtons() & 1 == 0 {
+            ivars.input.end_drag();
+            return;
+        }
+        let Some(id) = ivars.drag_pane.get() else { return };
+        let tabs = ivars.tabs.borrow();
+        if let Some(pane) = tabs.get(ivars.active_tab.get()).and_then(|tab| tab.pane(id)) {
+            pane.autoscroll_selection(speed);
         }
     }
 

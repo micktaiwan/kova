@@ -263,6 +263,12 @@ Each pane carries `id`, `window`, `tab`, `cwd`, `title`, `focused`, `pid`, `chil
   one transcript of that directory and the pane's last command is still `omp`, the restore resumes
   that conversation (`recover_agent_sessions_by_title` in `session.rs`). A title two conversations
   share names neither.
+- With a shared Codex app server, Kova identifies a live conversation by its terminal title
+  and full working directory among the server's open transcripts. Without a usable title,
+  an explicit `codex resume <id>` can identify an open conversation. When restoring a pane
+  saved with only `codex`, Kova checks the title against `~/.codex/session_index.jsonl` and
+  the directory against the transcript in `~/.codex/sessions/`. A missing or ambiguous match
+  leaves the command waiting for Enter.
 - `claude_session_id` (what `claude --resume` takes) and `claude_session_name` (the `/rename`
   name, `null` until there is one): Claude only, `null` on a Codex, Pi, omp or tazu pane so that a client
   passing it to `claude --resume` never gets an id Claude cannot open. **This id is the only
@@ -304,6 +310,12 @@ The conversation name outranks the pane's custom title in `Cmd+P`, open-pane sea
 focused pane also emits a `focus` event with `reason: "session"`.
 
 ## Subjects
+
+Both directions of `split` inherit the focused pane's subject, even with a different `cwd`.
+Splitting an unfiled pane leaves the new pane unfiled. Within a tab, `list-panes` follows
+the layout in column then row order. Members of each subject stay together in the same
+order as in the full `Cmd+P` list. When swapping columns across groups, `swap-pane`
+moves columns linked by a subject together.
 
 A subject is a named group of panes inside one tab, drawn in `Cmd+P` as a box under its name
 (`Cmd+→` files the selected pane, `Cmd+←` takes it out), and on screen as a colored band naming it

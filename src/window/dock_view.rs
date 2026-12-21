@@ -947,17 +947,13 @@ impl KovaView {
         {
             let mut tabs = self.ivars().tabs.borrow_mut();
             let tab = tabs.iter_mut().find(|t| t.contains(opener))?;
-            let focused = tab.focused_pane;
             match placement {
                 crate::pane_ui::Placement::PaneDown => tab.vsplit_at_pane(opener, pane),
                 _ => {
-                    tab.focused_pane = opener;
-                    tab.insert_column_after_focused(pane);
+                    tab.insert_column_after(opener, pane)?;
                 }
             }
             tab.share_with_ui_pane(opener, new_id, size);
-            // ui-show never takes the keyboard (§ 12).
-            tab.focused_pane = focused;
         }
         self.request_resize_all_panes();
         self.mark_dirty();

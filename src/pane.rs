@@ -387,6 +387,19 @@ fn step_in_order(
     }
 }
 
+/// Traversal indices in Cmd+P order. Each subject occupies the position
+/// of its first member. Unfiled panes each keep their own position in the
+/// sequence of groups. The original index breaks ties inside a group.
+pub(crate) fn subject_order<'a>(subjects: impl Iterator<Item = Option<&'a str>>) -> Vec<usize> {
+    let mut first = std::collections::HashMap::new();
+    let mut ranked: Vec<_> = subjects.enumerate().map(|(i, subject)| {
+        let rank = subject.map_or(i, |name| *first.entry(name).or_insert(i));
+        (rank, i)
+    }).collect();
+    ranked.sort_unstable();
+    ranked.into_iter().map(|(_, i)| i).collect()
+}
+
 /// Append to `subjects` the names in `named` it does not hold yet, in the
 /// order they come, each once.
 pub fn heal_subject_list(subjects: &mut Vec<String>, named: impl IntoIterator<Item = String>) {
@@ -1102,6 +1115,7 @@ impl Tab {
         col.panes.insert(at, pane);
         col.row_weights.insert(at, weight);
         col.custom_row_weights.insert(at, false);
+        self.heal_subjects();
         id
     }
 
@@ -1351,20 +1365,17 @@ impl Tab {
     // Split operations
     // ---------------------------------------------------------------
 
-    /// Insert a new column after the column containing the focused pane.
-    /// Returns the new pane's id.
-    pub fn insert_column_after_focused(&mut self, new_pane: Pane) -> PaneId {
-        let idx = self.column_index_of(self.focused_pane).unwrap_or(self.columns.len() - 1);
-        self.insert_column_at(idx + 1, new_pane)
-    }
-
-    /// Insert a new column right after the column holding `pane_id`, which is
-    /// how a new pane lands next to the box of a subject rather than next to
-    /// the focused pane. `None` when the tab holds no such pane: nothing is
-    /// inserted.
-    pub fn insert_column_after(&mut self, pane_id: PaneId, new_pane: Pane) -> Option<PaneId> {
-        let idx = self.column_index_of(pane_id)?;
-        Some(self.insert_column_at(idx + 1, new_pane))
+    /// All anchored splits inherit the source pane's subject, including
+    /// splits requested over IPC. A root split has no such anchor.
+    pub fn insert_column_after(&mut self, anchor: PaneId, mut new_pane: Pane) -> Option<PaneId> {
+        let (col, row) = self.position_of(anchor)?;
+        new_pane.subject = self.columns[col].panes[row].subject.clone();
+        let id = self.insert_column_at(col + 1, new_pane);
+        // A column with several rows can end in a different subject.
+        if row + 1 < self.columns[col].panes.len() {
+            self.group_subjects();
+        }
+        Some(id)
     }
 
     /// Append a new column at the end.
@@ -1392,9 +1403,10 @@ impl Tab {
     }
 
     /// Split the pane with target_id vertically (insert new pane below it within its column).
-    pub fn vsplit_at_pane(&mut self, target_id: PaneId, new_pane: Pane) {
-        if let Some(idx) = self.column_index_of(target_id) {
-            self.columns[idx].insert_pane_after(target_id, new_pane);
+    pub fn vsplit_at_pane(&mut self, target_id: PaneId, mut new_pane: Pane) {
+        if let Some((col, row)) = self.position_of(target_id) {
+            new_pane.subject = self.columns[col].panes[row].subject.clone();
+            self.columns[col].insert_pane_after(target_id, new_pane);
         }
     }
 
@@ -1418,6 +1430,7 @@ impl Tab {
         let focused_id = self.focused_pane;
         if let Some(idx) = self.column_index_of(focused_id) {
             self.columns[idx].append_pane(new_pane);
+            self.group_subjects();
         }
     }
 
@@ -1670,7 +1683,7 @@ impl Tab {
     /// its places change, one swap at a time. False when `order` is not a
     /// permutation of the tab's panes; nothing moves then.
     pub fn reorder_panes(&mut self, order: &[PaneId]) -> bool {
-        let current: Vec<PaneId> = self.pane_subjects().into_iter().map(|(id, _)| id).collect();
+        let mut current: Vec<_> = self.columns.iter().flat_map(|c| c.panes.iter().map(|p| p.id)).collect();
         let mut sorted_a = current.clone();
         let mut sorted_b = order.to_vec();
         sorted_a.sort_unstable();
@@ -1679,9 +1692,10 @@ impl Tab {
             return false;
         }
         for (i, &want) in order.iter().enumerate() {
-            let here = self.pane_subjects()[i].0;
-            if here != want {
-                self.swap_pane_positions(here, want);
+            if current[i] != want {
+                let j = current.iter().position(|&id| id == want).unwrap();
+                self.swap_pane_positions(current[i], want);
+                current.swap(i, j);
             }
         }
         true
@@ -1702,6 +1716,27 @@ impl Tab {
         let named: Vec<String> = self.pane_subjects().into_iter().filter_map(|(_, s)| s).collect();
         heal_subject_list(&mut self.subjects, named);
         self.heal_subject_colors();
+        self.group_subjects();
+    }
+
+    /// Repair a fragmented subject after a layout change or restoring an
+    /// older tab. Keep pane identities, focus, and the column/row structure.
+    pub(crate) fn group_subjects(&mut self) -> bool {
+        if !self.has_filed_panes() {
+            return false;
+        }
+        let panes = self.columns.iter().flat_map(|c| &c.panes);
+        let order = subject_order(panes.clone().map(|p| p.subject.as_deref()));
+        if order.iter().copied().eq(0..order.len()) {
+            return false;
+        }
+        let ids: Vec<_> = panes.map(|p| p.id).collect();
+        let target: Vec<_> = order.into_iter().map(|i| ids[i]).collect();
+        let moved = self.reorder_panes(&target);
+        if moved {
+            self.mark_all_dirty();
+        }
+        moved
     }
 
     /// Give a color to every subject that has none (a session saved before
@@ -1839,34 +1874,75 @@ impl Tab {
         freed
     }
 
+    /// Columns joined across a subject boundary travel together when
+    /// swapped with an outside column. Otherwise swapping the last member
+    /// with its neighbour and regrouping would immediately undo the swap.
+    fn column_block(&self, index: usize) -> std::ops::Range<usize> {
+        let joined = |left: usize| {
+            let subject = &self.columns[left].last_pane().subject;
+            subject.is_some() && subject == &self.columns[left + 1].first_pane().subject
+        };
+        let mut start = index;
+        let mut end = index + 1;
+        while start > 0 && joined(start - 1) {
+            start -= 1;
+        }
+        while end < self.columns.len() && joined(end - 1) {
+            end += 1;
+        }
+        start..end
+    }
+
+    fn swap_column_blocks(&mut self, a: usize, b: usize) {
+        let left = self.column_block(a.min(b));
+        let right = self.column_block(a.max(b));
+        if left == right || (left.len() == 1 && right.len() == 1) {
+            self.columns.swap(a, b);
+            self.column_weights.swap(a, b);
+            self.custom_weights.swap(a, b);
+            return;
+        }
+        // L M R → M L R → R M L. Keep the weights attached to the columns.
+        fn exchange<T>(items: &mut [T], l: &std::ops::Range<usize>, r: &std::ops::Range<usize>) {
+            items[l.start..r.start].rotate_left(l.len());
+            items[l.start..r.end].rotate_right(r.len());
+        }
+        exchange(&mut self.columns, &left, &right);
+        exchange(&mut self.column_weights, &left, &right);
+        exchange(&mut self.custom_weights, &left, &right);
+    }
+
     /// Swap the focused pane with its neighbor. For Left/Right, swap entire columns.
     pub fn swap_panes(&mut self, id1: PaneId, id2: PaneId, dir: NavDirection) -> bool {
         if id1 == id2 { return false; }
-        match dir {
+        let swapped = match dir {
             NavDirection::Left | NavDirection::Right => {
                 // Swap entire columns
                 let idx1 = match self.column_index_of(id1) { Some(i) => i, None => return false };
                 let idx2 = match self.column_index_of(id2) { Some(i) => i, None => return false };
                 if idx1 == idx2 {
                     // Same column: swap within VSplit
-                    return self.columns[idx1].swap_panes(id1, id2);
+                    self.columns[idx1].swap_panes(id1, id2)
+                } else {
+                    self.swap_column_blocks(idx1, idx2);
+                    true
                 }
-                self.columns.swap(idx1, idx2);
-                self.column_weights.swap(idx1, idx2);
-                self.custom_weights.swap(idx1, idx2);
-                true
             }
             NavDirection::Up | NavDirection::Down => {
                 // Swap within column's VSplit
                 let idx = match self.column_index_of(id1) { Some(i) => i, None => return false };
                 self.columns[idx].swap_panes(id1, id2)
             }
+        };
+        if swapped {
+            self.group_subjects();
         }
+        swapped
     }
 
     /// Reparent pane: move to adjacent column (Left/Right) or swap within column (Up/Down).
     pub fn reparent_pane(&mut self, focused_id: PaneId, dir: NavDirection) -> bool {
-        match dir {
+        let moved = match dir {
             NavDirection::Left | NavDirection::Right => {
                 // Reparent across columns: move pane to adjacent column
                 let col_idx = match self.column_index_of(focused_id) { Some(i) => i, None => return false };
@@ -1906,7 +1982,11 @@ impl Tab {
                     false
                 }
             }
+        };
+        if moved {
+            self.group_subjects();
         }
+        moved
     }
 
     /// Equalize: reset all column weights to 1.0 and all VSplit ratios proportionally (by leaf count).
@@ -3025,6 +3105,97 @@ mod tests {
             "a pane the tab does not hold inserts nothing"
         );
         assert_eq!(tab.columns.len(), 4);
+    }
+
+    #[test]
+    fn unfiled_splits_keep_the_anchor_focus_and_pending_command() {
+        let (a, _fa) = super::Pane::capture(10, 2);
+        let (b, _fb) = super::Pane::capture(10, 2);
+        let anchor = a.id;
+        let mut tab = super::Tab::with_columns(vec![vec![a], vec![b]]);
+        let (right, _fr) = super::Pane::capture(10, 2);
+        let (below, _fd) = super::Pane::capture(10, 2);
+        let (r, d) = (right.id, below.id);
+        right.pending_command.set(Some("echo example".into()));
+        tab.insert_column_after(anchor, right).unwrap();
+        tab.vsplit_at_pane(anchor, below);
+        assert_eq!(tab.focused_pane, anchor);
+        assert_eq!(tab.position_of(r), Some((1, 0)));
+        assert_eq!(tab.position_of(d), Some((0, 1)));
+        assert_eq!(tab.pane(r).unwrap().pending_command.take().as_deref(), Some("echo example"));
+        assert!(!tab.has_filed_panes());
+    }
+
+    fn subject_tab(names: &[Option<&str>]) -> (super::Tab, Vec<super::PaneId>) {
+        let mut ids = Vec::new();
+        let columns = names.iter().map(|name| {
+            let (mut pane, _reader) = super::Pane::capture(10, 2);
+            pane.subject = name.map(str::to_string);
+            ids.push(pane.id);
+            vec![pane]
+        }).collect();
+        (super::Tab::with_columns(columns), ids)
+    }
+
+    fn layout_ids(tab: &super::Tab) -> Vec<super::PaneId> {
+        tab.pane_subjects().into_iter().map(|(id, _)| id).collect()
+    }
+
+    #[test]
+    fn both_split_directions_inherit_the_anchor_subject_in_the_middle_of_a_group() {
+        let (mut tab, ids) = subject_tab(&[None, Some("api"), Some("api"), None]);
+        let (right, _fr) = super::Pane::capture(10, 2);
+        let (below, _fb) = super::Pane::capture(10, 2);
+        let (r, b) = (right.id, below.id);
+        tab.insert_column_after(ids[1], right).unwrap();
+        tab.vsplit_at_pane(ids[1], below);
+        assert_eq!(layout_ids(&tab), [ids[0], ids[1], b, r, ids[2], ids[3]]);
+        for id in [r, b] {
+            assert_eq!(tab.pane(id).unwrap().subject.as_deref(), Some("api"));
+        }
+        assert!(!tab.group_subjects());
+    }
+
+    #[test]
+    fn restoring_fragmented_subjects_matches_the_switcher_and_keeps_unfiled_panes() {
+        let (mut tab, ids) = subject_tab(&[Some("a"), None, None, Some("a"), Some("b"), None, Some("b")]);
+        tab.focused_pane = ids[5];
+        tab.pane_mut(ids[3]).unwrap().minimized = true;
+        tab.subjects = vec!["empty".into(), "b".into()];
+        tab.heal_subjects();
+        assert_eq!(layout_ids(&tab), [ids[0], ids[3], ids[1], ids[2], ids[4], ids[6], ids[5]]);
+        assert_eq!(tab.focused_pane, ids[5]);
+        assert!(tab.pane(ids[5]).unwrap().subject.is_none());
+        assert!(tab.pane(ids[3]).unwrap().minimized);
+        assert_eq!(tab.subjects, ["empty", "b", "a"]);
+        assert!(!tab.group_subjects(), "already grouped");
+    }
+
+    #[test]
+    fn swaps_move_whole_groups_across_other_columns_and_members_inside_a_group() {
+        use super::NavDirection::Right;
+        let (mut tab, ids) = subject_tab(&[Some("a"), Some("a"), None, Some("b"), Some("b"), Some("b")]);
+        tab.column_weights = vec![1., 2., 3., 4., 5., 6.];
+        tab.custom_weights[0] = true;
+        assert!(tab.swap_panes(ids[4], ids[1], Right));
+        assert_eq!(layout_ids(&tab), [ids[3], ids[4], ids[5], ids[2], ids[0], ids[1]]);
+        assert_eq!(tab.column_weights, [4., 5., 6., 3., 1., 2.]);
+        assert!(tab.custom_weights[4]);
+        assert!(tab.swap_panes(ids[2], ids[0], Right));
+        assert_eq!(layout_ids(&tab), [ids[3], ids[4], ids[5], ids[0], ids[1], ids[2]]);
+        assert!(tab.swap_panes(ids[0], ids[1], Right));
+        assert_eq!(layout_ids(&tab), [ids[3], ids[4], ids[5], ids[1], ids[0], ids[2]]);
+    }
+
+    #[test]
+    fn reopening_or_reparenting_cannot_leave_an_outsider_between_members() {
+        let (mut tab, ids) = subject_tab(&[Some("a"), Some("a"), None]);
+        let (outsider, _fd) = super::Pane::capture(10, 2);
+        let reopened = tab.restore_pane_at(0, 1, outsider);
+        assert_eq!(layout_ids(&tab), [ids[0], ids[1], reopened, ids[2]]);
+        assert!(tab.reparent_pane(ids[1], super::NavDirection::Right));
+        assert_eq!(layout_ids(&tab), [ids[0], ids[1], reopened, ids[2]]);
+        assert!(!tab.group_subjects());
     }
 
     #[test]
