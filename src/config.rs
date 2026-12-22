@@ -16,6 +16,35 @@ pub struct Config {
     pub switcher: SwitcherConfig,
     pub keys: KeysConfig,
     pub agents: AgentsConfig,
+    pub home: HomeConfig,
+}
+
+/// The home tab (`docs/home-tab-spec.md`), read at launch.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct HomeConfig {
+    /// Typed and run in the home tab Kova creates when there is none. Empty
+    /// (the default): Kova creates no home tab by itself.
+    pub command: String,
+    /// Where it starts; empty is the home directory. `~` is understood.
+    pub cwd: String,
+    pub title: String,
+    /// Panes in or under these directories never show under "Waiting for you".
+    pub hidden_dirs: Vec<String>,
+    /// Show the column on every tab of the home tab's window, not only there.
+    pub column_on_every_tab: bool,
+}
+
+impl Default for HomeConfig {
+    fn default() -> Self {
+        HomeConfig {
+            command: String::new(),
+            cwd: String::new(),
+            title: "Home".into(),
+            hidden_dirs: Vec::new(),
+            column_on_every_tab: false,
+        }
+    }
 }
 
 /// What Kova does on its own with the coding agents running in its panes.
@@ -242,6 +271,7 @@ impl Default for Config {
             switcher: SwitcherConfig::default(),
             keys: KeysConfig::default(),
             agents: AgentsConfig::default(),
+            home: HomeConfig::default(),
         }
     }
 }

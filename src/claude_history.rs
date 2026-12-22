@@ -134,7 +134,35 @@ pub struct Hit {
     pub last_active: u64,
 }
 
+/// An archived session that carries every term, with how often it says the
+/// weakest one and the indexed text it says it in.
+pub struct Mention {
+    pub hit: Hit,
+    pub mentions: usize,
+    pub said: String,
+}
+
 static INDEX: Mutex<Option<Index>> = Mutex::new(None);
+
+/// The index file is tens of MB, and a working agent appends to its transcript
+/// all the time: written at each change, it would cost every search its
+/// serialization. What a crash loses is read again from the transcripts.
+const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(300);
+static SAVED_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+/// The index changed: write it, off this thread, unless it was just written.
+fn save_soon() {
+    let mut saved = SAVED_AT.lock();
+    if saved.is_some_and(|at| at.elapsed() < SAVE_EVERY) {
+        return;
+    }
+    *saved = Some(std::time::Instant::now());
+    std::thread::spawn(|| {
+        if let Some(index) = INDEX.lock().as_mut() {
+            save_index(index);
+        }
+    });
+}
 
 fn home() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()))
@@ -857,9 +885,30 @@ pub fn warm() {
         let mut guard = INDEX.lock();
         let index = guard.get_or_insert_with(load_index);
         if refresh(index) > 0 {
-            save_index(index);
+            save_soon();
         }
     });
+}
+
+/// The agent and directory of conversation `id`, from an index brought up to
+/// date first. Its latest transcript wins when it has several. May read every
+/// transcript on a cold start, so never on the main thread.
+pub fn locate(id: &str) -> Option<(Agent, String)> {
+    let mut guard = INDEX.lock();
+    let index = guard.get_or_insert_with(load_index);
+    if refresh(index) > 0 {
+        save_soon();
+    }
+    locate_in(index, id)
+}
+
+fn locate_in(index: &Index, id: &str) -> Option<(Agent, String)> {
+    index
+        .sessions
+        .values()
+        .filter(|s| s.id == id)
+        .max_by_key(|s| s.last_active)
+        .map(|s| (s.agent, s.cwd.clone()))
 }
 
 /// Refresh the index, then return the archived sessions matching `query`,
@@ -884,7 +933,7 @@ pub fn search(query: &str, live: &[(Agent, String)]) -> Results {
     let mut guard = INDEX.lock();
     let index = guard.get_or_insert_with(load_index);
     if refresh(index) > 0 {
-        save_index(index);
+        save_soon();
     }
 
     let mut hits: Vec<Hit> = Vec::new();
@@ -932,6 +981,53 @@ pub fn search(query: &str, live: &[(Agent, String)]) -> Results {
     Results { hits, total, inside, inside_total }
 }
 
+/// The archived sessions that carry every term, those that say it most first,
+/// at most `limit` of them, and how many there are. Refreshes the index, like
+/// `search`, and leaves out the sessions in `live`.
+pub fn mentions(terms: &[String], live: &[(Agent, String)], limit: usize) -> (Vec<Mention>, usize) {
+    let mut guard = INDEX.lock();
+    let index = guard.get_or_insert_with(load_index);
+    if refresh(index) > 0 {
+        save_soon();
+    }
+    mentions_in(index, terms, live, limit)
+}
+
+fn mentions_in(index: &Index, terms: &[String], live: &[(Agent, String)], limit: usize) -> (Vec<Mention>, usize) {
+    let mut found: Vec<(bool, usize, &IndexedSession)> = index
+        .sessions
+        .values()
+        .filter(|s| !s.title.is_empty() && !live.iter().any(|(agent, id)| *agent == s.agent && id == &s.id))
+        .filter_map(|s| {
+            let title = s.title.to_lowercase();
+            let mut least = usize::MAX;
+            let mut named = true;
+            for t in terms {
+                let in_title = title.contains(t.as_str());
+                let count = s.text.matches(t.as_str()).count() + s.reply.matches(t.as_str()).count();
+                if count == 0 && !in_title {
+                    return None;
+                }
+                named &= in_title;
+                least = least.min(count);
+            }
+            Some((named, least, s))
+        })
+        .collect();
+    let total = found.len();
+    found.sort_by_key(|&(named, n, s)| std::cmp::Reverse((named, n, s.last_active)));
+    let out = found
+        .into_iter()
+        .take(limit)
+        .map(|(_, mentions, s)| Mention {
+            hit: Hit { agent: s.agent, id: s.id.clone(), cwd: s.cwd.clone(), title: s.title.clone(), last_active: s.last_active },
+            mentions,
+            said: format!("{}\n{}", s.text, s.reply),
+        })
+        .collect();
+    (out, total)
+}
+
 /// The indexed prompts of the sessions in `ids`, keyed by `(agent, id)`. Lets
 /// the palette search a live pane by what was said in it, not only by what its
 /// screen shows: Claude Code draws on the alternate screen, which keeps no
@@ -975,6 +1071,66 @@ pub fn hit_label(hit: &Hit) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Not a check: prints what a search costs on this machine's own index,
+    /// read and never written.
+    #[test]
+    #[ignore]
+    fn measure_a_search_on_the_real_index() {
+        let time = |what: &str, f: &mut dyn FnMut() -> usize| {
+            let at = std::time::Instant::now();
+            let n = f();
+            eprintln!("{what}: {n} in {:?}", at.elapsed());
+        };
+        let mut index = Index::default();
+        time("load, sessions", &mut || {
+            index = load_index();
+            index.sessions.len()
+        });
+        time("first refresh, changed", &mut || refresh(&mut index));
+        time("refresh, changed", &mut || refresh(&mut index));
+        for query in ["kova", "opus", "sidebar kova", "zzqx"] {
+            let terms = split_terms(query);
+            time(query, &mut || mentions_in(&index, &terms, &[], 8).1);
+        }
+        time("serialize, bytes", &mut || serde_json::to_string(&index).unwrap().len());
+    }
+
+    #[test]
+    fn the_archive_ranks_by_title_then_by_how_often_it_is_said() {
+        let entry = |id: &str, title: &str, text: &str, at: u64| -> IndexedSession {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "cwd": "/w", "title": title, "last_active": at, "indexed_len": 0, "text": text
+            }))
+            .unwrap()
+        };
+        let mut index = Index::default();
+        index.sessions.insert("a".into(), entry("once", "x", "invoice", 9));
+        index.sessions.insert("b".into(), entry("often", "x", "invoice invoice", 1));
+        index.sessions.insert("c".into(), entry("titled", "Invoice", "", 1));
+        index.sessions.insert("d".into(), entry("open", "x", "invoice", 1));
+        index.sessions.insert("e".into(), entry("other", "x", "nothing", 1));
+        let live = [(Agent::Claude, "open".to_string())];
+        let (found, total) = mentions_in(&index, &["invoice".to_string()], &live, 2);
+        assert_eq!(found.iter().map(|m| m.hit.id.as_str()).collect::<Vec<_>>(), ["titled", "often"]);
+        assert_eq!(total, 3);
+    }
+
+    #[test]
+    fn a_conversation_is_located_by_its_latest_transcript() {
+        let entry = |id: &str, cwd: &str, at: u64| -> IndexedSession {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "cwd": cwd, "title": "", "last_active": at, "indexed_len": 0, "text": ""
+            }))
+            .unwrap()
+        };
+        let mut index = Index::default();
+        index.sessions.insert("a".into(), entry("s1", "/old", 1));
+        index.sessions.insert("b".into(), entry("s1", "/new", 2));
+        index.sessions.insert("c".into(), entry("s2", "/other", 3));
+        assert_eq!(locate_in(&index, "s1"), Some((Agent::Claude, "/new".to_string())));
+        assert_eq!(locate_in(&index, "s9"), None);
+    }
 
     #[test]
     fn a_typed_prompt_is_kept_with_its_cwd() {

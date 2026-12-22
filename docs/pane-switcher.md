@@ -25,6 +25,8 @@ Click a desktop notification to go straight to the pane that sent it. Use **Cmd+
 | `m` | Panes by memory use, largest first | |
 | `r` | Panes by age, newest first. Creation times survive a relaunch. | |
 
+An interactive Codex pane appears in **w** while it reports activity, even if Kova cannot identify its conversation. It leaves the list when Codex waits at its prompt. Direct commands such as `codex exec` and `codex review` stay listed while they run.
+
 The status bar counts panes with work in progress (`✳N`), unread panes (`●N`) and restored agent panes you haven't shown yet (`◌N`).
 
 ## Pause an agent

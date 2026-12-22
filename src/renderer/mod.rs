@@ -179,6 +179,22 @@ pub struct SubjectStrip {
     pub segments: Vec<SubjectSegment>,
 }
 
+/// The home tab's column (`docs/home-tab-spec.md`), at the left edge of the
+/// window: nothing to draw when `width` is 0.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HomeColumn {
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub rows: Arc<Vec<crate::home::Row>>,
+    /// Index of the row under the pointer.
+    pub hovered: Option<usize>,
+    /// The pointer is on that row's cross, which takes it off the column.
+    pub on_cross: bool,
+    /// The pane the user is in: its rows are the highlighted ones.
+    pub here: Option<PaneId>,
+}
+
 /// The strip's segments from the tab's columns, left to right: for each,
 /// `(x, width, subject, focused)` — the subject being the first one filed
 /// among the column's panes, top first. Neighboring columns of the same
@@ -823,6 +839,7 @@ pub struct Renderer {
     pub pane_banner: Option<(String, [f32; 3])>,
     /// The active tab's subject strip, set by the window every frame.
     pub subject_strip: SubjectStrip,
+    pub home_column: HomeColumn,
     /// Boundary flash: (edge_x, top_y, bottom_y, alpha, is_right_edge). Set by window when navigation hits tab edge.
     pub boundary_flash: Option<(f32, f32, f32, f32, bool)>,
     /// Pane flash for search-palette jumps: (x, y, width, height, alpha).
@@ -1043,6 +1060,7 @@ pub(super) struct ChromeKey {
     pub counters: (usize, usize, usize),
     pub minimized_counts: (usize, usize),
     pub subject_strip: SubjectStrip,
+    pub home_column: HomeColumn,
     pub pane_banner: Option<(String, [f32; 3])>,
     pub boundary_flash: Option<(f32, f32, f32, f32, bool)>,
 }
@@ -1170,6 +1188,7 @@ impl Renderer {
             resize_feedback_text: None,
             pane_banner: None,
             subject_strip: SubjectStrip::default(),
+            home_column: HomeColumn::default(),
             boundary_flash: None,
             pane_flash: None,
             pane_flash_label: None,
@@ -1562,6 +1581,7 @@ impl Renderer {
             counters: (working_agents, unread_panes, sleeping_panes),
             minimized_counts,
             subject_strip: self.subject_strip.clone(),
+            home_column: self.home_column.clone(),
             pane_banner: self.pane_banner.clone(),
             boundary_flash: self.boundary_flash,
         };
@@ -1823,6 +1843,7 @@ impl Renderer {
                 self.build_tab_bar_vertices(&mut overlay_vertices, viewport_w, tab_titles, tab_bar_left_inset);
             }
             self.build_subject_strip_vertices(&mut overlay_vertices, viewport_w);
+            self.build_home_column_vertices(&mut overlay_vertices);
             self.build_global_status_bar_vertices(
                 &mut overlay_vertices,
                 viewport_w,
@@ -2626,6 +2647,128 @@ impl Renderer {
             );
         }
         self.subject_strip = strip;
+    }
+
+    /// The home tab's column. Each pane is a block of two lines: its name
+    /// after a mark in the color of its state, then its tab in the tab's own
+    /// color and the state in words when the mark does not say it. What waits
+    /// for the user is the brightest. The pane they are in is lifted off the
+    /// background, the row under the pointer lifted less; an arrow in the
+    /// margin points at the topic the agent is on.
+    /// Rows sit where `crate::home::row_tops` puts them, which is what the
+    /// click reads too.
+    fn build_home_column_vertices(&mut self, vertices: &mut Vec<Vertex>) {
+        use crate::home::{PaneState, Row, Section};
+        if self.home_column.width <= 0.0 {
+            return;
+        }
+        let cell_w = self.ctx.atlas.cell_width;
+        let cell_h = self.ctx.atlas.cell_height;
+        let column = std::mem::take(&mut self.home_column);
+        let right = column.width - 1.0;
+        let bg = self.tab_bar_bg;
+        let lift = |by: f32| [bg[0] + by, bg[1] + by, bg[2] + by * 1.15];
+        push_bg_quad(vertices, 0.0, column.y, right, column.height, bg);
+        push_bg_quad(vertices, right, column.y, 1.0, column.height, lift(0.10));
+
+        let no_bg = [0.0, 0.0, 0.0, 0.0];
+        let bright = [0.93, 0.93, 0.96, 1.0];
+        let soft = [0.62, 0.62, 0.68, 1.0];
+        let faint = [0.45, 0.45, 0.51, 1.0];
+        let left = 1.5 * cell_w;
+        let text_x = crate::home::TEXT_COL * cell_w;
+        let max_x = right - 1.5 * cell_w;
+        for (i, (top, row)) in crate::home::row_tops(&column.rows).into_iter().zip(column.rows.iter()).enumerate() {
+            let height = row.lines() * cell_h;
+            if top * cell_h + height > column.height {
+                break;
+            }
+            let y = column.y + top * cell_h;
+            let hovered = column.hovered == Some(i);
+            match row {
+                Row::Header(section, count) => {
+                    let title = section.title().to_uppercase();
+                    let end = self.ctx.render_status_text(vertices, &title, left, y, max_x, faint, no_bg);
+                    let mut rule_end = max_x;
+                    if *section != Section::JustLeft {
+                        let n = count.to_string();
+                        let n_x = max_x - n.chars().count() as f32 * cell_w;
+                        let fg = if *section == Section::Waiting { UNREAD_FG } else { faint };
+                        self.ctx.render_status_text(vertices, &n, n_x, y, max_x, fg, no_bg);
+                        rule_end = n_x - cell_w;
+                    }
+                    let rule_x = end + cell_w;
+                    push_bg_quad(vertices, rule_x, (y + cell_h / 2.0).round(), (rule_end - rule_x).max(0.0), 1.0, lift(0.08));
+                }
+                Row::More(n) => {
+                    if hovered {
+                        push_bg_quad(vertices, 0.0, y, right, height, lift(0.04));
+                    }
+                    let fg = if hovered { bright } else { soft };
+                    let text = format!("+{n} more");
+                    self.ctx.render_status_text(vertices, &text, text_x, y + 0.5 * cell_h, max_x, fg, no_bg);
+                }
+                Row::Entry { section, label, state, tab, tab_color, pane_id, current, .. } => {
+                    let here = pane_id.is_some() && *pane_id == column.here;
+                    if here {
+                        push_bg_quad(vertices, 0.0, y, right, height, lift(0.09));
+                    } else if hovered {
+                        push_bg_quad(vertices, 0.0, y, right, height, lift(0.04));
+                    }
+                    let state_fg = match state {
+                        Some(PaneState::Working) => [0.40, 0.80, 0.52, 1.0],
+                        Some(PaneState::Waiting) => UNREAD_FG,
+                        _ => faint,
+                    };
+                    let line1 = y + 0.5 * cell_h;
+                    let line2 = line1 + cell_h;
+                    if let Some(state) = state {
+                        let fg = if hovered && column.on_cross { bright } else { state_fg };
+                        self.ctx.render_status_text(vertices, state.mark(), left, line1, max_x, fg, no_bg);
+                    }
+                    if *current {
+                        self.ctx.render_status_text(vertices, crate::home::CURRENT_MARK, 0.25 * cell_w, line1, max_x, soft, no_bg);
+                    }
+                    let name_fg = match state {
+                        Some(PaneState::Waiting) => bright,
+                        _ if here || (hovered && !column.on_cross) => bright,
+                        Some(PaneState::Working) => [0.78, 0.78, 0.83, 1.0],
+                        _ => soft,
+                    };
+                    let room = ((max_x - text_x) / cell_w).floor().max(1.0) as usize;
+                    self.ctx.render_status_text(vertices, &crate::home::fit(label, room), text_x, line1, max_x, name_fg, no_bg);
+                    let Some(state) = state else {
+                        self.ctx.render_status_text(vertices, crate::home::NO_PANE, text_x, line2, max_x, faint, no_bg);
+                        continue;
+                    };
+                    let mut x = text_x;
+                    if !tab.is_empty() {
+                        // The tab's own color, lightened to read as text.
+                        let fg = tab_color.map_or(soft, |c| {
+                            let c = TAB_COLORS[c % TAB_COLORS.len()];
+                            let up = |v: f32| v + (1.0 - v) * 0.35;
+                            [up(c[0]), up(c[1]), up(c[2]), 1.0]
+                        });
+                        let word = state.words().map_or(0, |w| w.chars().count() + 2);
+                        x = self.ctx.render_status_text(
+                            vertices,
+                            &crate::home::fit(tab, room.saturating_sub(word).max(1)),
+                            x, line2, max_x, fg, no_bg,
+                        ) + 2.0 * cell_w;
+                    }
+                    // The section's title already says it.
+                    if *section == Section::Waiting && *state == PaneState::Waiting {
+                        continue;
+                    }
+                    let word_fg = if *state == PaneState::Waiting { state_fg } else { faint };
+                    let words = if hovered && column.on_cross { Some("remove from the list") } else { state.words() };
+                    if let Some(words) = words {
+                        self.ctx.render_status_text(vertices, words, x, line2, max_x, word_fg, no_bg);
+                    }
+                }
+            }
+        }
+        self.home_column = column;
     }
 
     fn build_tab_bar_vertices(

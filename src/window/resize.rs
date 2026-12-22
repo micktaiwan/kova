@@ -7,7 +7,10 @@ use super::*;
 impl KovaView {
     /// Mode 2: adjust the virtual width override of the active tab (all panes scale proportionally).
     pub(super) fn adjust_virtual_width(&self, dir: f32) {
-        let screen_w = self.drawable_viewport().width;
+        if self.home_on_screen() {
+            return;
+        }
+        let screen_w = self.pane_area_width();
         let step = (0.33 * screen_w).max(200.0 * self.backing_scale());
         let min_w = self.min_split_width_px();
         let mut tabs = self.ivars().tabs.borrow_mut();
@@ -18,7 +21,7 @@ impl KovaView {
             tab.virtual_width_override = if new_vw > screen_w { new_vw } else { 0.0 };
             self.enforce_max_pane_width(tab, screen_w, min_w);
             tab.clamp_scroll(screen_w, min_w);
-            self.scroll_to_reveal_pane(tab, tab.focused_pane, screen_w);
+            self.scroll_to_reveal_pane(tab, tab.focused_pane);
             self.set_resize_feedback("Virtual", tab, screen_w, min_w);
         }
         drop(tabs);
@@ -269,7 +272,7 @@ impl KovaView {
         // the tab scrolls horizontally instead. Capping them here mutated
         // column_weights and dropped virtual_width_override for good, so coming
         // back to the wide display never restored the layout.
-        let screen_w = self.drawable_viewport().width;
+        let screen_w = self.pane_area_width();
         let min_w = self.min_split_width_px();
         {
             let mut tabs = self.ivars().tabs.borrow_mut();

@@ -68,15 +68,17 @@ command do something else.
 
 ```json
 { "cmd": "split", "direction": "horizontal" | "vertical",
-  "command": "<optional shell cmd>", "cwd": "<optional absolute path>" }
+  "command": "<optional shell cmd>", "cwd": "<optional absolute path>",
+  "tab_id": <optional int>, "run": <optional bool> }
 ```
 
+- `tab_id` opens the pane in that tab instead, in whichever window it is, as its last full-height column. Nothing the user sees or types into changes: the tab on screen, the keyboard focus and the focused pane of that tab all stay. This is how an agent starts work beside the panes of a subject while the user is elsewhere. `direction` can then only be `horizontal`, and the new pane is unfiled. The home tab is refused, and so is a tab still being restored at launch.
 - `direction` defaults to `horizontal`.
-- `cwd` falls back to the focused pane's CWD.
+- `cwd` falls back to the CWD of the focused pane (of that tab, with `tab_id`).
 - Both directions inherit the focused pane's subject, even with an explicit `cwd`. Splitting an unfiled pane leaves the new pane unfiled.
-- If `command` is provided, the new shell **types it at its prompt without pressing Enter**, once the shell is ready: the line waits for review (this is what `ask` relies on to leave a `--resume` line on screen). Send `{"cmd":"send-keys","pane_id":N,"text":"\n"}` to run it. An Enter sent before the line appears would reach the shell first.
+- If `command` is provided, the new shell **types it at its prompt without pressing Enter**, once the shell is ready: the line waits for review (this is what `ask` relies on to leave a `--resume` line on screen). Send `{"cmd":"send-keys","pane_id":N,"text":"\n"}` to run it. An Enter sent before the line appears would reach the shell first. `"run": true` has Kova press Enter itself at the right moment; it is refused without a `command`.
 
-Response: `{ "data": { "pane_id": <new-id> } }`
+Response: `{ "data": { "pane_id": <new-id> } }`, plus `tab_id` when one was given.
 
 ---
 
@@ -109,7 +111,8 @@ Response: `{ "data": [ { ... }, ... ] }` where each entry has:
   "active": true,
   "has_bell": false,
   "has_completion": false,
-  "has_running": false
+  "has_running": false,
+  "home": false
 }
 ```
 
@@ -186,7 +189,9 @@ The pane switcher, open-pane search results, IPC `title`, and automatic tab titl
 
 `minimized` is `true` for a pane collapsed with `minimize-pane` (`Cmd+M` by default). Such a pane still runs and is still listed here; it simply takes no layout space and is not drawn. Kova marks it with a `⊟` glyph in the pane switcher and counts it in the status bar. A remote client should keep showing it and mark it the same way rather than filter it out.
 
-`working` is `true` when the app in the pane is actively generating or running a tool, detected from its OSC 0/2 title: Claude Code prepends an **animated Braille spinner glyph** (U+2800–U+28FF, e.g. `⠂`/`⠐`) followed by a space *only while it works*. At the prompt it instead shows an asterisk-like idle marker (`✳ Claude Code`) or a plain title, so the asterisk is explicitly NOT treated as busy. Counting panes with `working: true` therefore gives the number of Claude Code sessions actually busy — as opposed to those merely open and waiting for input (which stay `is_idle: false` too, since the `claude` process is always a child). It reads the live OSC 0/2 title even when a sticky custom title (OSC 1 / manual rename) shadows the display. Kova also shows this count in the global status bar as `✳N` (hidden when zero).
+`working` is `true` when the live OSC 0/2 title starts with a spinner (a Braille glyph, `◐` or `◑` followed by a space), or the program reports `state=working` over OSC 7501. A custom display title leaves this check intact. A plain title or an idle marker such as `✳ Claude Code` carries no activity signal.
+
+An interactive Codex client waiting at the prompt can have both `is_idle: false` (the process is open) and `working: false` (the turn has ended). Cmd+P → `w` and Cmd+Shift+H exclude that client even if `agent` is null because its conversation could not be identified. Direct `codex exec`, `codex e` and `codex review` commands count as foreground jobs.
 
 `background_work` is `true` when the pane's agent rests at its prompt while shells it started keep running (Claude Code's session registry says `status: "shell"`). Such a pane is not `working`, but quitting Kova would kill that work; the global status bar's `✳N` counts both, and the working list (Cmd+Shift+H) shows both.
 
@@ -903,6 +908,61 @@ Sets the pane's custom title — the same field that `Cmd+Option+R` and `OSC 1` 
 One thing outranks it in the pane's display title: the current agent conversation name (`agent_session_name` in `list-panes`). A sticky title outlives whatever the pane is used for next, so a pane running a named session shows that name, and the custom title reappears once the session ends or its name is cleared. The per-pane status bar uses the separate rule described under `list-panes`.
 
 Response: `{ "ok": true }`.
+
+---
+
+### `set-home-tab`, `set-home-topics`, `get-home` — the home tab
+
+```json
+{ "cmd": "set-home-tab", "tab_id": 3 }
+{ "cmd": "set-home-topics", "topics": [ { "label": "Search bug: tests to approve", "session_id": "3f2a…", "current": true } ] }
+{ "cmd": "get-home" }
+```
+
+The home tab is always first in its window, holds a single pane, and shows on its left the panes its
+agent talks about (`docs/home-tab-spec.md`). `tab_id: null` unmarks it. `set-home-topics` replaces
+the whole list (12 at most, `[]` clears it) and answers `{"topics":1,"unresolved":[],"dismissed":[]}`: `dismissed`
+holds the labels the user took off the column, by closing their pane or with their cross (ignored until their conversation is open
+again, so stop declaring them), `unresolved`
+holds the labels whose pane or conversation is not open. `get-home` answers the rows of the column
+with their live state, or no `data` when there is no home tab. `visible` is true when the column is on
+screen, in the home tab or, with `[home] column_on_every_tab`, in any tab of its window.
+
+`close-pane`, `close-tab`, `merge-tab`, `move-pane` and `split` answer an error when they would
+close, fill or empty the home tab. Without a `tab_id`, `split` acts on the tab on screen: while the user
+is on the home tab, give the `tab_id` of another tab, or use `new-tab`. Kova.app only.
+
+---
+
+### `find-panes` — which pane talks about X
+
+```json
+{ "cmd": "find-panes", "query": "invoice export", "limit": 8 }
+```
+
+Finds the open panes, then the closed conversations, that carry every word of `query` (split on spaces
+and commas, case ignored) in their name, directory, subject, conversation or, when none of those has it,
+on their screen. It reads the same index as `Cmd+Shift+F`, on a worker thread. `limit` (8 by default, 50
+at most) caps each list. The home tab's pane is left out: its agent talks about every subject.
+
+```json
+{ "ok": true, "data": {
+  "panes": [ { "pane_id": 42, "tab_id": 3, "tab": "Work", "title": "Billing", "cwd": "/src/app",
+    "agent": "Claude", "session_id": "3f2a…", "state": "idle", "hidden": false,
+    "named": false, "mentions": 12, "snippet": "…the invoice export fails on…" } ],
+  "panes_total": 1,
+  "closed": [ { "session_id": "9b1c…", "agent": "Claude", "title": "Export the invoices", "cwd": "/src/app",
+    "last_active": 1766400000, "hidden": false, "mentions": 3, "snippet": "…" } ],
+  "closed_total": 1
+} }
+```
+
+Ranked: all the words in the name first (`named`), then whole words before pieces of longer ones, then
+`mentions`, how often the rarest word is said. `snippet` is the latest line that says it, lowercased.
+`state` is the one of `get-home`. `hidden` marks what sits under a `[home] hidden_dirs` folder: a caller
+that shows results to others leaves it out. When nothing has every word, the panes that have some of them
+come back with the others in `missing`. Conversations of Codex and Pi are not indexed: their panes are
+found by name and screen. Kova.app only.
 
 ---
 

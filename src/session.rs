@@ -70,6 +70,9 @@ pub struct SavedTab {
     /// Absent in sessions written before: colors are then drawn on restore.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub subject_colors: std::collections::BTreeMap<String, usize>,
+    /// The home tab and its topics (`Tab::home`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<crate::home::HomeTab>,
 }
 
 /// Flat column format (v4): a column is a list of panes with row weights.
@@ -385,6 +388,7 @@ pub fn snapshot_tab(tab: &Tab) -> SavedTab {
         geometry_scale: if tab.geometry_scale > 0.0 { Some(tab.geometry_scale) } else { None },
         subjects: tab.subjects.clone(),
         subject_colors: tab.subject_colors.iter().map(|(k, v)| (k.clone(), *v)).collect(),
+        home: tab.home.clone(),
     }
 }
 
@@ -1096,6 +1100,7 @@ pub fn restore_saved_tab(saved: &SavedTab, cols: u16, rows: u16, config: &Config
         dock_geometry: std::cell::Cell::new(crate::pane::DockGeometry::default()),
         subjects: saved.subjects.clone(),
         subject_colors: saved.subject_colors.iter().map(|(k, v)| (k.clone(), *v)).collect(),
+        home: saved.home.clone(),
     };
     tab.heal_subjects();
     tab.rebuild_minimized_stack();
@@ -1143,6 +1148,7 @@ fn restore_window_tabs(ws: &WindowSession, config: &Config) -> Option<(Vec<Tab>,
                     // Copy visual metadata so the tab bar looks right
                     placeholder.custom_title = saved_tab.custom_title.clone();
                     placeholder.color = saved_tab.color;
+                    placeholder.home = saved_tab.home.clone();
                     tabs.push(placeholder);
                     deferred.push((i, saved_tab.clone()));
                 }
@@ -1347,6 +1353,51 @@ mod tests {
         let (line, run) = reopen_line(&shell);
         assert_eq!(line.as_deref(), Some("npm run dev > /tmp/log"), "the last command is offered");
         assert!(!run, "a pane with no conversation runs nothing");
+    }
+
+    #[test]
+    fn the_home_tab_and_its_topics_survive_a_save_and_other_tabs_carry_nothing() {
+        let (p, _fd) = crate::pane::Pane::capture(10, 2);
+        let mut tab = Tab::with_columns(vec![vec![p]]);
+        assert!(serde_json::to_value(snapshot_tab(&tab)).unwrap().get("home").is_none());
+        tab.home = Some(crate::home::HomeTab {
+            dismissed: Vec::new(),
+            seen: Vec::new(),
+            topics: vec![crate::home::Topic {
+                label: "Billing".into(),
+                session_id: Some("abc-1".into()),
+                pane_id: None,
+                current: true,
+            }],
+        });
+        let json = serde_json::to_string(&snapshot_tab(&tab)).unwrap();
+        let back: SavedTab = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.home, tab.home);
+    }
+
+    /// A removed worktree used to take the whole tab with it (22/12/2026).
+    #[test]
+    fn a_tab_comes_back_whole_when_the_directory_of_one_pane_is_gone() {
+        let root = std::env::temp_dir().canonicalize().unwrap().join(format!("kova-gone-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let dir = root.to_str().unwrap().to_string();
+        let saved = |cwd: String| SavedPane { cwd: Some(cwd), last_command: None, ..pane("/") };
+        let (p, _fd) = crate::pane::Pane::capture(10, 2);
+        let mut tab = snapshot_tab(&Tab::with_columns(vec![vec![p]]));
+        tab.flat_columns = Some(vec![SavedFlatColumn {
+            panes: vec![saved(format!("{dir}/worktrees/removed")), saved(dir.clone())],
+            row_weights: vec![1.0, 1.0],
+            custom_row_weights: None,
+        }]);
+        let back = restore_saved_tab(&tab, 80, 24, &Config::default(), true).expect("the tab is restored");
+        let mut panes = 0;
+        back.for_each_pane(&mut |p| {
+            panes += 1;
+            assert_eq!(p.cwd().as_deref(), Some(dir.as_str()), "the closest directory left");
+        });
+        assert_eq!(panes, 2);
+        drop(back);
+        let _ = std::fs::remove_dir(&root);
     }
 
     #[test]
@@ -1685,6 +1736,7 @@ mod tests {
                 geometry_scale: None,
                 subjects: Vec::new(),
                 subject_colors: Default::default(),
+                home: None,
             }],
             active_tab: 0,
             frame: None,

@@ -140,7 +140,7 @@ fn nothing_to_show_status(thinking: usize) -> String {
 /// Focus a pane wherever it lives: find the window holding it, bring that
 /// window front and let it switch to the right tab. Also flashes the pane
 /// border so the jump is visible when it lands far from where the eye was.
-fn focus_pane_in_any_window(pane_id: PaneId) {
+pub(super) fn focus_pane_in_any_window(pane_id: PaneId) {
     let mtm = unsafe { MainThreadMarker::new_unchecked() };
     let app = NSApplication::sharedApplication(mtm);
     let ns_windows = app.windows();

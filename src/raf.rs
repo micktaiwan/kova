@@ -119,7 +119,7 @@ fn is_bidi_control(c: char) -> bool {
 /// One line of display text: control and bidi formatting characters
 /// (newlines included) become spaces, runs of whitespace collapse, and anything past `MAX_ITEM_CHARS`
 /// is cut with an ellipsis. Counted in chars, never bytes.
-fn display_text(raw: &str) -> String {
+pub(crate) fn display_text(raw: &str) -> String {
     let cleaned: String = raw.chars().map(|c| if c.is_control() || is_bidi_control(c) { ' ' } else { c }).collect();
     let one_line = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
     if one_line.chars().count() <= MAX_ITEM_CHARS {

@@ -90,6 +90,8 @@ struct FramePanes {
     focus_reporting: bool,
     tab_titles: Vec<(String, bool, Option<usize>, bool, bool, bool, bool)>,
     panes_vp: PaneViewport,
+    /// Where the panes start: the home column's width, when it is shown.
+    pane_left: f32,
     screen_width: f32,
     total_columns: usize,
     focused_column: usize,
@@ -189,6 +191,10 @@ impl KovaView {
         self.flush_pending_resize();
         phase("flush_pending_resize");
 
+        // Before anything reads the tab order or the panes' width.
+        self.tick_home();
+        phase("home_tab");
+
         // Docked native views follow their panes (splits, resize, tab switch).
         self.sync_docks();
         phase("sync_docks");
@@ -246,6 +252,7 @@ impl KovaView {
             focus_reporting,
             tab_titles,
             panes_vp: active_panes_vp,
+            pane_left,
             screen_width,
             total_columns,
             focused_column,
@@ -268,7 +275,7 @@ impl KovaView {
         self.sync_window_title(&pane_data);
         phase("window_title");
 
-        self.wake_shown_panes(active_idx, &pane_data, screen_width);
+        self.wake_shown_panes(active_idx, &pane_data, pane_left, screen_width);
         phase("wake_panes");
 
         // Collect split separators from active tab
@@ -330,6 +337,8 @@ impl KovaView {
             )
         };
         phase("url_hover");
+        // Reads the cell size from the renderer: before the write lock.
+        let home_column = self.home_column();
         let mut r = renderer.write();
         phase("renderer_lock");
         r.hovered_url = hover_segments;
@@ -338,8 +347,8 @@ impl KovaView {
         // Count hidden panes (fully off-screen). Minimized panes are excluded:
         // they are zero-sized by design, not hidden by horizontal scroll.
         let (hidden_left, hidden_right) = hidden_pane_counts(
-            pane_data.iter().map(|p| (p.viewport.x, p.viewport.width, p.minimized)),
-            screen_width,
+            pane_data.iter().map(|p| (p.viewport.x - pane_left, p.viewport.width, p.minimized)),
+            screen_width - pane_left,
         );
         let keys_config = ivars.config.get().map(|c| &c.keys);
 
@@ -568,6 +577,7 @@ impl KovaView {
         }
 
         r.subject_strip = subject_strip;
+        r.home_column = home_column;
         phase("overlay_data");
         let drawn = r.render_panes(&layer, &pane_data, &separators, &tab_titles, filter_data.as_ref(), left_inset, hidden_left, hidden_right, focused_column, total_columns, active_tab, total_tabs, &active_tab_name, working_agents, unread_panes, sleeping_panes, minimized_counts, show_help, show_mem_report, rp_data.as_ref(), stw_data.as_ref(), sp_data.as_ref(), ps_data.as_ref(), help_hint_remaining, keys_config, self.frame_requested());
         phase("render");
@@ -596,10 +606,10 @@ impl KovaView {
     /// asleep there would sit as a bare prompt next to the one being read.
     /// Click, Cmd+P, Cmd+J, a notification, a tab switch and `focus-pane` all
     /// end with the pane on screen, so this one place covers them.
-    fn wake_shown_panes(&self, active_idx: usize, pane_data: &[crate::renderer::PaneRenderData], screen_width: f32) {
+    fn wake_shown_panes(&self, active_idx: usize, pane_data: &[crate::renderer::PaneRenderData], pane_left: f32, screen_width: f32) {
         let shown = shown_pane_ids(
-            pane_data.iter().map(|p| (p.pane_id, p.minimized, p.viewport.x, p.viewport.width)),
-            screen_width,
+            pane_data.iter().map(|p| (p.pane_id, p.minimized, p.viewport.x - pane_left, p.viewport.width)),
+            screen_width - pane_left,
         );
         let tabs = self.ivars().tabs.borrow();
         let Some(tab) = tabs.get(active_idx) else { return };
@@ -825,9 +835,9 @@ impl KovaView {
                 );
                 ivars.active_tab.set(active);
                 let tab = &mut tabs[active];
-                let screen_w = self.drawable_viewport().width;
+                let screen_w = self.pane_area_width();
                 tab.clamp_scroll(screen_w, self.min_split_width_px());
-                self.scroll_to_reveal_pane(tab, tab.focused_pane, screen_w);
+                self.scroll_to_reveal_pane(tab, tab.focused_pane);
                 tab.mark_all_dirty();
                 drop(tabs);
                 self.resize_all_panes();
@@ -867,13 +877,15 @@ impl KovaView {
                 let tab_bar_h = (cell_h * 2.0).round();
                 let drawable_size = layer.drawableSize();
                 let screen_width = drawable_size.width as f32;
-                let virtual_width = tab.virtual_width(screen_width, split_min_w);
+                // Same rule as `home_inset`, which the input and resize paths read.
+                let pane_left = if self.has_home_column(tab) { crate::home::column_width(screen_width, cell_w) } else { 0.0 };
+                let virtual_width = tab.virtual_width(screen_width - pane_left, split_min_w);
                 let global_bar_h = cell_h;
                 // Same rule as `subject_strip_height`, which the input and
                 // resize paths read: a row only where a pane is filed.
                 let strip_h = if tab.has_filed_panes() { cell_h } else { 0.0 };
                 let panes_vp = PaneViewport {
-                    x: -tab.scroll_offset_x,
+                    x: pane_left - tab.scroll_offset_x,
                     y: tab_bar_h + strip_h,
                     width: virtual_width,
                     height: drawable_size.height as f32 - tab_bar_h - strip_h - global_bar_h,
@@ -946,7 +958,7 @@ impl KovaView {
 
                 let on_screen = pane_data
                     .iter()
-                    .filter(|p| is_on_screen(p.minimized, p.viewport.x, p.viewport.width, screen_width))
+                    .filter(|p| is_on_screen(p.minimized, p.viewport.x - pane_left, p.viewport.width, screen_width - pane_left))
                     .count();
                 if outlines_focused_pane(on_screen) {
                     for entry in pane_data.iter_mut().filter(|p| p.is_focused) {
@@ -1051,6 +1063,8 @@ impl KovaView {
                             let before: String = rs.input.chars().take(rs.cursor).collect();
                             let after: String = rs.input.chars().skip(rs.cursor).collect();
                             format!("{}▏{}", before, after)
+                        } else if t.home.is_some() {
+                            format!("{} {}", crate::home::TAB_MARK, t.title())
                         } else {
                             t.title()
                         };
@@ -1092,6 +1106,7 @@ impl KovaView {
             focus_reporting,
             tab_titles,
             panes_vp,
+            pane_left,
             screen_width,
             total_columns,
             focused_column,

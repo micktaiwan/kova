@@ -263,6 +263,27 @@ fn root_key(root: &DockRoot, event: &NSEvent) {
     }
 }
 
+define_class!(
+    // SAFETY: NSView has no subclassing requirement; no Drop.
+    /// Holds the pane views and cuts them at the home column: what is scrolled
+    /// under the column neither shows over it nor takes its clicks. It has no
+    /// surface of its own, a click beside the views goes to the Kova view.
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "KovaDockClip"]
+    struct DockClip;
+
+    unsafe impl NSObjectProtocol for DockClip {}
+
+    impl DockClip {
+        #[unsafe(method(hitTest:))]
+        fn hit_test(&self, point: CGPoint) -> *mut NSView {
+            let hit: *mut NSView = unsafe { msg_send![super(self), hitTest: point] };
+            if std::ptr::eq(hit as *const u8, self as *const Self as *const u8) { std::ptr::null_mut() } else { hit }
+        }
+    }
+);
+
 /// The root of the pane view holding `view`, if any.
 fn root_of(view: &NSView) -> Option<Retained<NSView>> {
     // The views are ours and alive: their superview chain is safe to walk.
@@ -790,6 +811,33 @@ impl KovaView {
                 });
             }
         }
+        if showing.is_empty() && ivars.docks.borrow().is_empty() {
+            return;
+        }
+        let left_pt = {
+            let tabs = ivars.tabs.borrow();
+            tabs.get(ivars.active_tab.get()).map_or(0.0, |t| self.home_inset(t)) as CGFloat / scale as CGFloat
+        };
+        let clip = ivars
+            .dock_clip
+            .borrow_mut()
+            .get_or_insert_with(|| {
+                let clip: Retained<DockClip> = unsafe { msg_send![DockClip::alloc(mtm), init] };
+                clip.setWantsLayer(true);
+                if let Some(layer) = clip.layer() {
+                    layer.setMasksToBounds(true);
+                }
+                self.addSubview(&clip);
+                Retained::into_super(clip)
+            })
+            .clone();
+        let area = CGRect::new(CGPoint::new(left_pt, 0.0), CGSize::new((self.frame().size.width - left_pt).max(0.0), height_pt));
+        if clip.frame() != area {
+            clip.setFrame(area);
+        }
+        for (_, rect, ..) in &mut placed {
+            rect.origin.x -= left_pt;
+        }
         let mut docks = ivars.docks.borrow_mut();
         docks.retain(|id, view| {
             let keep = showing.contains(id);
@@ -809,7 +857,7 @@ impl KovaView {
             if !docks.contains_key(id) {
                 let view = build(mtm);
                 view.root.setHidden(true);
-                self.addSubview(&view.root);
+                clip.addSubview(&view.root);
                 docks.insert(*id, view);
             }
         }
@@ -940,6 +988,10 @@ impl KovaView {
     /// focus. `None` when `opener` is not here.
     /// It gets `size` of the room `opener` had.
     pub fn ui_open_pane(&self, opener: PaneId, placement: crate::pane_ui::Placement, size: f32) -> Option<PaneId> {
+        // The home tab holds one pane; a docked view fits in it.
+        if self.refuse_split_on_home(opener) {
+            return None;
+        }
         let config = self.ivars().config.get()?;
         let pane = crate::pane::Pane::placeholder(20, 6, config).ok()?;
         pane.ui_pane.set(true);

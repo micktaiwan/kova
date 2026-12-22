@@ -254,6 +254,8 @@ impl KovaView {
         match crate::session::restore_saved_tab(&entry.tab, cols, rows, config, false) {
             Some(mut tab) => {
                 tab.adopt_geometry_scale(self.backing_scale());
+                // Reopened as an ordinary tab: another one may be home by now.
+                tab.home = None;
                 let mut tabs = self.ivars().tabs.borrow_mut();
                 let new_idx = self.ivars().active_tab.get() + 1;
                 tabs.insert(new_idx, tab);

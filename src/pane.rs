@@ -486,6 +486,8 @@ pub struct Tab {
     /// the subject is created, then kept (saved with the session) so a
     /// subject looks the same from one day to the next.
     pub subject_colors: std::collections::HashMap<String, usize>,
+    /// Set on the home tab, the one kept first and alone (`crate::home`).
+    pub home: Option<crate::home::HomeTab>,
 }
 
 /// Pixel conversion factor between the display a tab's geometry was expressed in
@@ -513,6 +515,15 @@ pub fn pinned_virtual_width(
     } else {
         None
     }
+}
+
+/// `path` when it is a directory, else the closest directory above it.
+/// `None` for a relative path with nothing left to try.
+fn nearest_dir(path: &str) -> Option<String> {
+    std::path::Path::new(path)
+        .ancestors()
+        .find(|p| !p.as_os_str().is_empty() && p.is_dir())
+        .map(|p| p.to_string_lossy().into_owned())
 }
 
 fn geometry_ratio(from: f32, to: f32) -> Option<f32> {
@@ -598,6 +609,7 @@ impl Tab {
             dock_geometry: Cell::new(DockGeometry::default()),
             subjects: Vec::new(),
             subject_colors: std::collections::HashMap::new(),
+            home: None,
         })
     }
 
@@ -625,6 +637,7 @@ impl Tab {
             dock_geometry: Cell::new(DockGeometry::default()),
             subjects: Vec::new(),
             subject_colors: std::collections::HashMap::new(),
+            home: None,
         }
     }
 
@@ -661,6 +674,7 @@ impl Tab {
             dock_geometry: Cell::new(DockGeometry::default()),
             subjects: Vec::new(),
             subject_colors: std::collections::HashMap::new(),
+            home: None,
         }
     }
 
@@ -689,6 +703,7 @@ impl Tab {
             dock_geometry: Cell::new(DockGeometry::default()),
             subjects: Vec::new(),
             subject_colors: std::collections::HashMap::new(),
+            home: None,
         })
     }
 
@@ -716,6 +731,7 @@ impl Tab {
             dock_geometry: Cell::new(DockGeometry::default()),
             subjects: Vec::new(),
             subject_colors: std::collections::HashMap::new(),
+            home: None,
         })
     }
 
@@ -2171,7 +2187,15 @@ impl Pane {
     }
 
     pub fn spawn(cols: u16, rows: u16, config: &Config, working_dir: Option<&str>) -> Result<Self, Box<dyn std::error::Error>> {
-        Ok(Self::new(Surface::spawn(cols, rows, config, working_dir)?))
+        // A directory deleted since (a removed git worktree) must not cost the
+        // pane: a restored tab is dropped whole when one of its panes fails.
+        let dir = working_dir.and_then(nearest_dir);
+        if let (Some(asked), Some(dir)) = (working_dir, dir.as_deref()) {
+            if asked != dir {
+                log::warn!("Pane: {} no longer exists, opening in {}", asked, dir);
+            }
+        }
+        Ok(Self::new(Surface::spawn(cols, rows, config, dir.as_deref())?))
     }
 
     /// Create a lightweight placeholder pane with a dummy PTY (no shell process).

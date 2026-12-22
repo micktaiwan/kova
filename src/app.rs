@@ -427,6 +427,11 @@ impl AppDelegate {
                                     let _ = responder.send(response);
                                     continue;
                                 }
+                                // Searched on a worker thread, which answers itself.
+                                if let crate::ipc::IpcCommand::FindPanes { query, limit } = cmd {
+                                    crate::window::find_panes(query, limit, responder);
+                                    continue;
+                                }
                                 match handle_ipc_command(cmd, &ivars.windows, &ivars.config) {
                                     Disposition::Reply(response) => {
                                         let _ = responder.send(response);
@@ -843,6 +848,19 @@ fn handle_ipc_command(
     windows: &RefCell<Vec<Retained<NSWindow>>>,
     config_cell: &OnceCell<Config>,
 ) -> Disposition {
+    // The home tab stays first, alone and open, whoever asks.
+    let refusal = {
+        let wins = windows.borrow();
+        // `split` acts on the key window, or the first one when none is.
+        let target = wins.iter().position(|w| w.isKeyWindow()).unwrap_or(0);
+        wins.iter()
+            .enumerate()
+            .filter_map(|(i, w)| kova_view(w).map(|v| (i, v)))
+            .find_map(|(i, v)| v.ipc_home_refusal(&cmd, i == target))
+    };
+    if let Some(message) = refusal {
+        return Disposition::Reply(crate::ipc::IpcResponse::Error { message });
+    }
     match crate::ipc::host::dispatch(&KovaAppHost { windows }, cmd) {
         Ok(disposition) => disposition,
         Err(cmd) => Disposition::Reply(handle_ipc_command_sync(cmd, windows, config_cell)),
@@ -859,8 +877,11 @@ fn handle_ipc_command_sync(
     use crate::ipc::IpcCommand;
 
     match cmd {
-        IpcCommand::Split { direction, cmd: command, cwd } => {
-            handle_ipc_split(windows, config_cell, &direction, command, cwd)
+        IpcCommand::Split { cmd: command, cwd, tab_id: Some(tab_id), run, .. } => {
+            handle_ipc_split_in_tab(windows, config_cell, tab_id, command, cwd, run)
+        }
+        IpcCommand::Split { direction, cmd: command, cwd, tab_id: None, run } => {
+            handle_ipc_split(windows, config_cell, &direction, command, cwd, run)
         }
         IpcCommand::NewTab { cwd, cmd } => {
             handle_ipc_new_tab(windows, config_cell, cwd, cmd)
@@ -897,6 +918,19 @@ fn handle_ipc_command_sync(
         IpcCommand::WakePane(pane_id) => handle_ipc_wake_pane(windows, pane_id),
         IpcCommand::PausePane(pane_id) => handle_ipc_pause_pane(windows, pane_id),
         IpcCommand::ListSubjects => handle_ipc_list_subjects(windows),
+        IpcCommand::SetHomeTab { tab_id } => handle_ipc_set_home_tab(tab_id),
+        IpcCommand::SetHomeTopics(topics) => {
+            let count = topics.len();
+            match window::home_column::set_topics(topics) {
+                Ok((unresolved, dismissed)) => crate::ipc::IpcResponse::Ok {
+                    data: Some(serde_json::json!({ "topics": count - dismissed.len(), "unresolved": unresolved, "dismissed": dismissed })),
+                },
+                Err(message) => crate::ipc::IpcResponse::Error { message },
+            }
+        }
+        IpcCommand::GetHome => crate::ipc::IpcResponse::Ok {
+            data: windows.borrow().iter().filter_map(|w| kova_view(w)).find_map(|v| v.ipc_get_home()),
+        },
         IpcCommand::SetPaneSubject { pane_id, subject } => {
             handle_ipc_set_pane_subject(windows, pane_id, subject)
         }
@@ -939,6 +973,7 @@ fn handle_ipc_command_sync(
         // state, which lives on the delegate. Reaching here means that branch was
         // lost in a refactor.
         IpcCommand::Ask(_)
+        | IpcCommand::FindPanes { .. }
         | IpcCommand::ListAsks
         | IpcCommand::AskDnd { .. }
         | IpcCommand::AnswerAsk { .. }
@@ -1013,6 +1048,7 @@ fn handle_ipc_split(
     direction: &str,
     command: Option<String>,
     cwd: Option<String>,
+    run: bool,
 ) -> crate::ipc::IpcResponse {
     use crate::ipc::IpcResponse;
 
@@ -1043,13 +1079,41 @@ fn handle_ipc_split(
     // Determine CWD: explicit param > focused pane's CWD
     let effective_cwd = cwd.or_else(|| view.ipc_focused_cwd());
 
-    let new_pane_id = view.ipc_split(config, split_dir, effective_cwd.as_deref(), command);
+    let new_pane_id = view.ipc_split(config, split_dir, effective_cwd.as_deref(), command, run);
     match new_pane_id {
         Some(id) => IpcResponse::Ok {
             data: Some(serde_json::json!({"pane_id": id})),
         },
         None => IpcResponse::Error { message: "split failed".to_string() },
     }
+}
+
+/// IPC: open a pane in the tab `tab_id`, whichever window holds it, without
+/// showing it.
+fn handle_ipc_split_in_tab(
+    windows: &RefCell<Vec<Retained<NSWindow>>>,
+    config_cell: &OnceCell<Config>,
+    tab_id: u32,
+    command: Option<String>,
+    cwd: Option<String>,
+    run: bool,
+) -> crate::ipc::IpcResponse {
+    use crate::ipc::IpcResponse;
+
+    let Some(config) = config_cell.get() else {
+        return IpcResponse::Error { message: "config not loaded".to_string() };
+    };
+    for win in windows.borrow().iter() {
+        let Some(view) = kova_view(win) else { continue };
+        match view.ipc_split_in_tab(config, tab_id, cwd.as_deref(), command.clone(), run) {
+            Some(Ok(id)) => {
+                return IpcResponse::Ok { data: Some(serde_json::json!({"pane_id": id, "tab_id": tab_id})) }
+            }
+            Some(Err(message)) => return IpcResponse::Error { message },
+            None => {}
+        }
+    }
+    IpcResponse::Error { message: format!("tab {} not found", tab_id) }
 }
 
 /// IPC: create a new tab in the key window.
@@ -1389,6 +1453,21 @@ fn handle_ipc_list_subjects(windows: &RefCell<Vec<Retained<NSWindow>>>) -> crate
         }
     }
     crate::ipc::IpcResponse::Ok { data: Some(serde_json::Value::Array(out)) }
+}
+
+/// IPC: mark a tab as the home tab, or unmark it with `None`.
+fn handle_ipc_set_home_tab(tab_id: Option<u32>) -> crate::ipc::IpcResponse {
+    let outcome = match tab_id {
+        Some(id) => window::home_column::set_home(id),
+        None => {
+            window::home_column::unset_home();
+            Ok(())
+        }
+    };
+    match outcome {
+        Ok(()) => crate::ipc::IpcResponse::Ok { data: Some(serde_json::json!({ "tab_id": tab_id })) },
+        Err(message) => crate::ipc::IpcResponse::Error { message },
+    }
 }
 
 /// IPC: file a pane under a subject of its tab, or take it out of its subject.

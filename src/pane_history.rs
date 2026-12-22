@@ -162,6 +162,14 @@ impl PaneHistory {
     }
 }
 
+impl PaneHistory {
+    /// The pane visited most recently that is not in `except` and still exists.
+    pub fn last_other_than(&self, except: &[PaneId], state: &dyn Fn(PaneId) -> PaneState) -> Option<PaneId> {
+        let visited = self.entries.get(..=self.pos)?;
+        visited.iter().rev().copied().find(|id| !except.contains(id) && state(*id) != PaneState::Gone)
+    }
+}
+
 static HISTORY: Mutex<PaneHistory> = Mutex::new(PaneHistory::new());
 
 /// Record a visit in the global trail.
@@ -181,9 +189,25 @@ pub fn forward(state: &dyn Fn(PaneId) -> PaneState) -> Option<PaneId> {
     HISTORY.lock().ok().and_then(|mut h| h.forward(state))
 }
 
+/// The pane the user was in before those of `except` (`PaneHistory::last_other_than`).
+pub fn last_other_than(except: &[PaneId], state: &dyn Fn(PaneId) -> PaneState) -> Option<PaneId> {
+    HISTORY.lock().ok().and_then(|h| h.last_other_than(except, state))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_pane_just_left_skips_the_one_asked_about_and_closed_ones() {
+        let h = trail(&[1, 2, 3, 9]);
+        assert_eq!(h.last_other_than(&[9], &all_focusable), Some(3));
+        assert_eq!(h.last_other_than(&[9], &except(&[3], PaneState::Gone)), Some(2));
+        assert_eq!(h.last_other_than(&[9, 3], &all_focusable), Some(2), "nor the pane one is in");
+        assert_eq!(h.last_other_than(&[9], &except(&[3], PaneState::Hidden)), Some(3), "a minimized pane can be restored");
+        assert_eq!(trail(&[9]).last_other_than(&[9], &all_focusable), None);
+        assert_eq!(PaneHistory::new().last_other_than(&[9], &all_focusable), None);
+    }
 
     fn all_focusable(_: PaneId) -> PaneState {
         PaneState::Focusable

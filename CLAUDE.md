@@ -71,6 +71,8 @@ cp assets/kova.icns /Applications/Kova.app/Contents/Resources/
 
 - **"A pane focuses by itself": the line `IPC: focused pane N` does not prove IPC** — it is written by `ipc_focus_pane` (`src/window/ipc_handlers.rs`), which Cmd+P, Cmd+J, a notification click, the search palette and the duplicate dialog also take. To find the author: look at the `performKeyEquivalent` line just before (a Cmd+P = the user), then search the transcripts `~/.claude/projects/**/*.jsonl` for `new-tab`, `close-tab`, `split` or `focus-pane` sent at the same moment. One real case: another Claude session testing a Kova client was opening and closing tabs in the user's Kova. Log lines carry only the time, not the date: filter by line number from a known marker, not by time.
 
+- **The width of the panes is not the width of the window** — with `[home] column_on_every_tab`, the home column takes the left of every tab. Anything that sizes, scrolls or clamps a tab's panes reads `pane_area_width()`, never `drawable_viewport().width`, and anything that asks which pane is at a pixel goes through `pane_under` (or tests `home_inset`): a pane scrolled under the column is still in the layout, and `Tab::hit_test` alone finds it there. The same goes for a native view, which AppKit draws over the Metal column: it is added to the clip view of `sync_docks` (`src/window/dock_view.rs`), never to the Kova view directly.
+
 ## Tests
 
 - **Run the automated tests after every code change.** As soon as a change touches Rust code, run `cargo test` (the target is global, no need for `build.sh` for that) and check that everything is green before considering the change done. A red test is part of the diff: fix it, don't leave it aside.
@@ -84,6 +86,7 @@ cp assets/kova.icns /Applications/Kova.app/Contents/Resources/
 - Mac-only, no cross-platform
 - Performance and minimal RAM above all
 - Kova is a terminal that agents can also draw native UI in: `kova ask` cards (`docs/decision-cards-spec.md`) and views inside panes (`docs/pane-ui-spec.md`). It also serves as a terminal library for a host app (work described in `docs/embedding.md`).
+- **Kova gives agents a place, not a brain.** The home tab (`docs/home-tab-spec.md`) is where the user talks to the one agent that manages the others: Kova provides the fixed tab, the column and the click, and never decides what the agent says or which pane matters. It exists because an ordinary pane holding that agent got closed in a cleanup: nothing told it apart. A new command or gesture that closes, splits, moves or merges tabs has to say what it does to the home tab (`refuse_on_home`, `ipc_home_refusal`); `home::enforce` is only the net under them.
 - **Behavior the user has validated ("that works for me", "it's good") no longer changes; the code itself can move, provided tests prove the behavior is identical.** Required order: the tests that freeze the behavior first, green, then the move. If a review finds a gap between the code and the specs, the specs are aligned with the code, never the reverse: changing validated behavior introduces regressions on something already accepted.
 
 ## The `kova` skill is this tool's public surface

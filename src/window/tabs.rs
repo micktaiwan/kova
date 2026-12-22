@@ -113,6 +113,21 @@ impl KovaView {
         unsafe { none_item.setTarget(Some(&*self)) };
         menu.addItem(&none_item);
 
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+        let home_item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                &NSString::from_str("Home tab"),
+                Some(objc2::sel!(homeTabToggled:)),
+                &empty_ke,
+            )
+        };
+        if self.ivars().tabs.borrow().get(tab_idx).is_some_and(|t| t.home.is_some()) {
+            home_item.setState(objc2_app_kit::NSControlStateValueOn);
+        }
+        unsafe { home_item.setTarget(Some(&*self)) };
+        menu.addItem(&home_item);
+
         // Show menu at click location (synchronous, blocks until user picks or dismisses)
         let location = event.locationInWindow();
         let _ok: bool = unsafe {
@@ -218,6 +233,9 @@ impl KovaView {
         cwd: Option<&str>,
         command: Option<String>,
     ) -> Option<PaneId> {
+        if self.refuse_split_on_home(anchor) {
+            return None;
+        }
         let (tab_idx, anchor_vp) = {
             let tabs = self.ivars().tabs.borrow();
             let idx = tabs.iter().position(|t| t.contains(anchor))?;
@@ -271,7 +289,7 @@ impl KovaView {
                     // we are already scrolling (virtual width > screen), grow
                     // the virtual space by the new column's width instead of
                     // shrinking the existing panes.
-                    let screen = self.drawable_viewport().width;
+                    let screen = self.pane_area_width();
                     let min_w = self.min_split_width_px();
                     let old_virtual = tab.virtual_width(screen, min_w);
                     // Grouping a multi-row column may put the new pane in a
@@ -290,7 +308,7 @@ impl KovaView {
             }
             tab.focused_pane = new_id;
             // Auto-scroll to reveal the new pane
-            self.scroll_to_reveal_pane(tab, new_id, self.drawable_viewport().width);
+            self.scroll_to_reveal_pane(tab, new_id);
         }
         self.ivars().active_tab.set(tab_idx);
 
@@ -301,6 +319,9 @@ impl KovaView {
 
     /// Split at the root level: the new pane spans the full width/height.
     pub(super) fn do_split_root(&self, direction: SplitDirection) {
+        if self.focused_pane().is_some_and(|p| self.refuse_split_on_home(p.id)) {
+            return;
+        }
         let config = match self.ivars().config.get() {
             Some(c) => c,
             None => return,
@@ -350,7 +371,7 @@ impl KovaView {
         let mut tabs = self.ivars().tabs.borrow_mut();
         let idx = self.ivars().active_tab.get();
         if let Some(tab) = tabs.get_mut(idx) {
-            let screen = self.drawable_viewport().width;
+            let screen = self.pane_area_width();
             let min_w = self.min_split_width_px();
             let old_virtual = tab.virtual_width(screen, min_w);
             // Width of the pane we split from, to size the new column like a sibling.
@@ -434,6 +455,9 @@ impl KovaView {
 
     /// Close focused pane. If it's the last pane in the tab, close the tab.
     pub(super) fn do_close_pane_or_tab(&self) {
+        if self.refuse_on_home() {
+            return;
+        }
         // Collect info for confirmation dialog BEFORE holding the borrow,
         // because NSAlert runs a modal run loop that can dispatch events
         // which access tabs → would panic on double borrow.
@@ -512,11 +536,11 @@ impl KovaView {
         let new_columns = tabs[idx].num_visible_columns();
         tabs[idx].scale_virtual_width(old_columns, new_columns);
         // Clamp scroll and auto-scroll to reveal focused pane
-        let full = self.drawable_viewport();
+        let area_w = self.pane_area_width();
         let min_w = self.min_split_width_px();
-        tabs[idx].clamp_scroll(full.width, min_w);
+        tabs[idx].clamp_scroll(area_w, min_w);
         let tab = &mut tabs[idx];
-        self.scroll_to_reveal_pane(tab, new_focus, full.width);
+        self.scroll_to_reveal_pane(tab, new_focus);
         drop(tabs);
         self.resize_all_panes();
     }
@@ -635,6 +659,9 @@ impl KovaView {
     /// Close the entire active tab (all its panes), with confirmation.
     /// Saves to recent projects before closing.
     pub(super) fn do_close_tab(&self) {
+        if self.refuse_on_home() {
+            return;
+        }
         // Capture the target tab index once — the confirmation modal pumps events,
         // so `active_tab` could drift before we call remove_tab.
         let target_idx = self.ivars().active_tab.get();
@@ -728,6 +755,9 @@ impl KovaView {
     /// - 2+ tabs + no other window → detach to new window directly
     /// - 2+ tabs + other windows → overlay with "New Window" option
     pub(super) fn do_detach_tab(&self) {
+        if self.refuse_on_home() {
+            return;
+        }
         let tab_count = self.ivars().tabs.borrow().len();
         let mtm = unsafe { MainThreadMarker::new_unchecked() };
         let source = self.window().unwrap();
@@ -909,11 +939,11 @@ impl KovaView {
                 tabs[idx].scale_virtual_width(old_columns, new_columns);
                 tabs[idx].minimized_stack.retain(|&pid| pid != focused_id);
 
-                let full = self.drawable_viewport();
+                let area_w = self.pane_area_width();
                 let min_w = self.min_split_width_px();
-                tabs[idx].clamp_scroll(full.width, min_w);
+                tabs[idx].clamp_scroll(area_w, min_w);
                 let tab = &mut tabs[idx];
-                self.scroll_to_reveal_pane(tab, new_focus, full.width);
+                self.scroll_to_reveal_pane(tab, new_focus);
 
                 // Create a new tab from the extracted pane
                 let new_tab = Tab::from_pane(extracted, self.backing_scale());
@@ -939,6 +969,9 @@ impl KovaView {
     /// Merge the current tab into another tab (show overlay to pick target).
     /// No-op if there's only one tab.
     pub(super) fn do_merge_tab(&self) {
+        if self.refuse_on_home() {
+            return;
+        }
         let tabs = self.ivars().tabs.borrow();
         if tabs.len() <= 1 {
             log::debug!("do_merge_tab: only one tab, ignoring");
@@ -946,7 +979,7 @@ impl KovaView {
         }
         let active = self.ivars().active_tab.get();
         let entries: Vec<MergeTabEntry> = tabs.iter().enumerate()
-            .filter(|(i, _)| *i != active)
+            .filter(|(i, t)| *i != active && t.home.is_none())
             .map(|(i, t)| MergeTabEntry {
                 label: t.title(),
                 tab_index: i,
@@ -954,6 +987,10 @@ impl KovaView {
             .collect();
         drop(tabs);
 
+        if entries.is_empty() {
+            self.set_transient_status("No other tab to merge into: the home tab holds a single pane");
+            return;
+        }
         if entries.len() == 1 {
             // Only one possible target — merge directly
             let target = entries[0].tab_index;

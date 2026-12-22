@@ -77,6 +77,8 @@ fn foreground_pgid(master_fd: i32, child_pid: u32) -> Option<i32> {
 pub struct ProcessInfo {
     pub name: String,
     pub version: Option<String>,
+    /// A one-shot Codex command runs without the interactive title spinner.
+    pub codex_batch: bool,
 }
 
 impl ProcessInfo {
@@ -164,11 +166,12 @@ pub fn process_info(pid: u32) -> ProcessInfo {
     let args = proc_args(pid);
     let name = args
         .as_ref()
-        .map(|(_, argv0)| program_name(argv0))
+        .map(|(_, argv0, _)| program_name(argv0))
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| proc_comm(pid));
-    let version = args.as_ref().and_then(|(exe_path, _)| version_from_exe_path(exe_path));
-    ProcessInfo { name, version }
+    let version = args.as_ref().and_then(|(exe_path, _, _)| version_from_exe_path(exe_path));
+    let codex_batch = name == "codex" && args.is_some_and(|(_, _, batch)| batch);
+    ProcessInfo { name, version, codex_batch }
 }
 
 /// Which process names the foreground group: the agent when it belongs to
@@ -181,13 +184,13 @@ fn described_pid(fg_pgid: i32, agent: Option<(u32, i32)>) -> u32 {
     }
 }
 
-/// The executable path and argv[0] of `pid`, via `KERN_PROCARGS2`.
+/// The executable path, argv[0] and whether argv[1] names a batch subcommand.
 ///
 /// The area is laid out as: argc (i32), the executable path, NUL padding, then
-/// argv[0], argv[1]… Only the first two fields are wanted and they sit at the
+/// argv[0], argv[1]… The fields we need sit at the
 /// front, so a small buffer is enough — the kernel copies out what fits instead
 /// of failing, which avoids allocating `KERN_ARGMAX` (1 MiB) per probe.
-fn proc_args(pid: u32) -> Option<(String, String)> {
+fn proc_args(pid: u32) -> Option<(String, String, bool)> {
     let mut buf = vec![0u8; 4096];
     let mut len = buf.len();
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as libc::c_int];
@@ -207,9 +210,11 @@ fn proc_args(pid: u32) -> Option<(String, String)> {
     parse_proc_args(&buf[..len])
 }
 
-/// Split a `KERN_PROCARGS2` buffer into (executable path, argv[0]).
-fn parse_proc_args(buf: &[u8]) -> Option<(String, String)> {
-    let body = buf.get(std::mem::size_of::<libc::c_int>()..)?; // skip argc
+/// Check argc before inspecting argv[1] so we never read the environment
+/// as a command. Keep only the mode, never the prompt or other arguments.
+fn parse_proc_args(buf: &[u8]) -> Option<(String, String, bool)> {
+    let (argc, body) = buf.split_first_chunk::<4>()?;
+    let argc = libc::c_int::from_ne_bytes(*argc);
     let end = body.iter().position(|&b| b == 0)?;
     let exe_path = String::from_utf8_lossy(&body[..end]).into_owned();
     // The path is followed by one or more NULs before argv[0] starts.
@@ -217,7 +222,10 @@ fn parse_proc_args(buf: &[u8]) -> Option<(String, String)> {
     let start = rest.iter().position(|&b| b != 0)?;
     let rest = &rest[start..];
     let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
-    Some((exe_path, String::from_utf8_lossy(&rest[..end]).into_owned()))
+    let batch = argc > 1 && rest.get(end + 1..).is_some_and(|args| {
+        args.starts_with(b"exec\0") || args.starts_with(b"e\0") || args.starts_with(b"review\0")
+    });
+    Some((exe_path, String::from_utf8_lossy(&rest[..end]).into_owned(), batch))
 }
 
 /// The kernel's `p_comm` for `pid` — the fallback when argv[0] is unreadable.
@@ -1077,19 +1085,30 @@ mod tests {
         let buf = procargs_buffer("/usr/bin/vim", &["vim", "notes.md"]);
         assert_eq!(
             parse_proc_args(&buf),
-            Some(("/usr/bin/vim".to_string(), "vim".to_string()))
+            Some(("/usr/bin/vim".to_string(), "vim".to_string(), false))
         );
     }
 
     #[test]
     fn proc_args_survives_a_truncated_buffer() {
-        // Only argv[0] is needed, so a buffer cut short mid-argv still answers.
+        // A buffer cut short mid-argv still supplies the program name.
         let buf = procargs_buffer("/usr/bin/vim", &["vim", "notes.md"]);
         let cut = buf.len() - 4;
         assert_eq!(
             parse_proc_args(&buf[..cut]),
-            Some(("/usr/bin/vim".to_string(), "vim".to_string()))
+            Some(("/usr/bin/vim".to_string(), "vim".to_string(), false))
         );
+    }
+
+    #[test]
+    fn codex_batch_requires_a_complete_subcommand_in_argv() {
+        for arg in ["exec", "e", "review", "resume", "review my patch", "exec-more"] {
+            let buf = procargs_buffer("/bin/codex", &["codex", arg, "prompt"]);
+            assert_eq!(parse_proc_args(&buf).unwrap().2, matches!(arg, "exec" | "e" | "review"));
+        }
+        let mut buf = procargs_buffer("/bin/codex", &["codex"]);
+        buf.extend_from_slice(b"exec\0");
+        assert!(!parse_proc_args(&buf).unwrap().2);
     }
 
     #[test]
@@ -1143,9 +1162,9 @@ mod tests {
 
     #[test]
     fn label_joins_the_name_and_version() {
-        let claude = ProcessInfo { name: "claude".into(), version: Some("2.1.226".into()) };
+        let claude = ProcessInfo { name: "claude".into(), version: Some("2.1.226".into()), codex_batch: false };
         assert_eq!(claude.label(), "claude 2.1.226");
-        let vim = ProcessInfo { name: "vim".into(), version: None };
+        let vim = ProcessInfo { name: "vim".into(), version: None, codex_batch: false };
         assert_eq!(vim.label(), "vim");
     }
 

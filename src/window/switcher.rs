@@ -1461,12 +1461,15 @@ impl KovaView {
         // An empty filtered list still opens: the answer "nothing is unread" is
         // one the overlay has to give out loud, and `u` from there shows all the
         // panes again. Only the unfiltered list can refuse to open.
+        // Filter and remember the same snapshot. A turn can finish between
+        // two reads of the live title while the overlay is being built.
+        let at_work = self.panes_at_work();
         let groups = if filtered {
             retain_attention_rows(groups)
         } else if view == SwitcherView::Working {
             // Opens even when empty, like the unread list: "nothing is
             // working" is the answer, and `w` goes back to all the panes.
-            retain_working_rows(groups, &self.panes_at_work())
+            retain_working_rows(groups, &at_work)
         } else {
             groups
         };
@@ -1524,7 +1527,6 @@ impl KovaView {
 
         let scroll = vec![0usize; columns.len()];
         let attention = self.pane_attention();
-        let at_work = self.panes_at_work();
         let subject_colors = self.switcher_subject_colors();
         *self.ivars().pane_switcher.borrow_mut() = Some(PaneSwitcherState {
             columns,
@@ -2168,11 +2170,11 @@ impl KovaView {
     /// lose its title and its empty subjects without a word. Merging the whole
     /// tab is its own gesture.
     fn move_pane_to_neighbour_tab(&self, pane_id: PaneId, forward: bool) -> Result<Option<String>, &'static str> {
-        let full = self.drawable_viewport();
+        let area_w = self.pane_area_width();
         let min_w = self.min_split_width_px();
         let mut tabs = self.ivars().tabs.borrow_mut();
         let Some(src) = tabs.iter().position(|t| t.pane(pane_id).is_some()) else { return Ok(None) };
-        let Some(dst) = (if forward { Some(src + 1) } else { src.checked_sub(1) }).filter(|&d| d < tabs.len()) else {
+        let Some(dst) = (if forward { Some(src + 1) } else { src.checked_sub(1) }).filter(|&d| tabs.get(d).is_some_and(|t| t.home.is_none())) else {
             return Ok(None);
         };
         if tabs[src].is_single_pane() {
@@ -2187,7 +2189,7 @@ impl KovaView {
         }
         let new_columns = tabs[src].num_visible_columns();
         tabs[src].scale_virtual_width(old_columns, new_columns);
-        tabs[src].clamp_scroll(full.width, min_w);
+        tabs[src].clamp_scroll(area_w, min_w);
         let target = &mut tabs[dst];
         let old_columns = target.num_visible_columns();
         if forward {
@@ -2200,7 +2202,7 @@ impl KovaView {
         }
         let new_columns = target.num_visible_columns();
         target.scale_virtual_width(old_columns, new_columns);
-        target.clamp_scroll(full.width, min_w);
+        target.clamp_scroll(area_w, min_w);
         let title = target.title();
         log::info!("pane switcher: moved pane {} from tab {} to tab {}", pane_id, src, dst);
         Ok(Some(title))
@@ -2306,7 +2308,7 @@ impl KovaView {
             if let Some(tab) = tabs.iter_mut().find(|t| t.contains(new_id)) {
                 if tab.pane(new_id).and_then(|p| p.subject.as_deref()) != Some(name.as_str()) {
                     file_under_subject(tab, new_id, &name);
-                    self.scroll_to_reveal_pane(tab, new_id, self.drawable_viewport().width);
+                    self.scroll_to_reveal_pane(tab, new_id);
                     self.request_resize_all_panes();
                 }
             }
@@ -3030,7 +3032,7 @@ mod tests {
 
     #[test]
     fn switcher_row_names_the_binary_and_its_version() {
-        let claude = ProcessInfo { name: "claude".into(), version: Some("2.1.226".into()) };
+        let claude = ProcessInfo { name: "claude".into(), version: Some("2.1.226".into()), codex_batch: false };
         assert_eq!(
             switcher_process_label(Some(&claude), "Corriger child_processes"),
             Some("claude 2.1.226".to_string())
@@ -3039,7 +3041,7 @@ mod tests {
 
     #[test]
     fn switcher_row_stays_quiet_when_the_title_is_already_the_binary() {
-        let vim = ProcessInfo { name: "vim".into(), version: None };
+        let vim = ProcessInfo { name: "vim".into(), version: None, codex_batch: false };
         assert_eq!(switcher_process_label(Some(&vim), "vim"), None);
         // A shell prompt has no foreground process at all.
         assert_eq!(switcher_process_label(None, "kova"), None);

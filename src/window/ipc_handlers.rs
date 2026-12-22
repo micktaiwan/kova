@@ -147,6 +147,16 @@ pub enum MoveError {
     Refused(String),
 }
 
+/// A pane arrives at the end of a tab as a full-height column. The tab keeps
+/// its focused pane, and its other columns their width when it scrolls.
+fn add_last_column(tab: &mut Tab, pane: Pane) -> PaneId {
+    let old_columns = tab.num_visible_columns();
+    let id = tab.append_column(pane);
+    let new_columns = tab.num_visible_columns();
+    tab.scale_virtual_width(old_columns, new_columns);
+    id
+}
+
 /// `move-pane` on one window's tabs: carry `pane_ids`, in that order, to the
 /// end of `target` as one column each. The tab on screen stays the tab on
 /// screen (`active` is the index of that tab, kept pointing at it as tabs come
@@ -254,10 +264,7 @@ pub fn move_panes_in(
         }
         let dest = match dest_id.and_then(|id| tabs.iter().position(|t| t.id == id)) {
             Some(d) => {
-                let old_columns = tabs[d].num_visible_columns();
-                tabs[d].append_column(pane);
-                let new_columns = tabs[d].num_visible_columns();
-                tabs[d].scale_virtual_width(old_columns, new_columns);
+                add_last_column(&mut tabs[d], pane);
                 d
             }
             None => {
@@ -316,6 +323,7 @@ pub fn collect_tabs_in(
             has_bell: tab.has_bell,
             has_completion: tab.has_completion,
             has_running: tab.has_running,
+            home: tab.home.is_some(),
         });
     }
 }
@@ -377,12 +385,61 @@ impl KovaView {
         direction: SplitDirection,
         cwd: Option<&str>,
         command: Option<String>,
+        run: bool,
     ) -> Option<PaneId> {
         let anchor = self.focused_pane()?.id;
         let new_id = self.split_at(config, anchor, direction, cwd, command)?;
+        if run {
+            if let Some(pane) = self.ivars().tabs.borrow().iter().find_map(|t| t.pane(new_id)) {
+                pane.run_pending_command();
+            }
+        }
         self.refresh_open_pane_switcher();
         log::info!("IPC: split created pane {}", new_id);
         Some(new_id)
+    }
+
+    /// IPC: `split` with a `tab_id`: a new pane, last column of that tab. The
+    /// tab on screen, the keyboard and the focused pane of that tab stay as
+    /// they are: an agent opens it while the user works elsewhere. `None` when
+    /// the tab is not in this window.
+    pub fn ipc_split_in_tab(
+        &self,
+        config: &crate::config::Config,
+        tab_id: TabId,
+        cwd: Option<&str>,
+        command: Option<String>,
+        run: bool,
+    ) -> Option<Result<PaneId, String>> {
+        let (cwd, (cols, rows)) = {
+            let tabs = self.ivars().tabs.borrow();
+            let tab = tabs.iter().find(|t| t.id == tab_id)?;
+            // Its restore replaces the placeholder, and the new pane with it.
+            if self.ivars().deferred_tabs.borrow().iter().any(|(id, _)| *id == tab_id) {
+                return Some(Err(format!("tab {tab_id} is still being restored: try again in a moment")));
+            }
+            let cwd = cwd.map(String::from).or_else(|| tab.pane(tab.focused_pane).and_then(|p| p.cwd()));
+            let mut viewport = self.panes_viewport_for_tab(tab);
+            viewport.width /= (tab.num_visible_columns() + 1) as f32;
+            (cwd, self.viewport_to_grid(&viewport))
+        };
+        let pane = match Pane::spawn(cols, rows, config, cwd.as_deref()) {
+            Ok(pane) => pane,
+            Err(e) => return Some(Err(format!("could not open a pane: {e}"))),
+        };
+        pane.pending_command.set(command);
+        if run {
+            pane.run_pending_command();
+        }
+        let new_id = {
+            let mut tabs = self.ivars().tabs.borrow_mut();
+            let tab = tabs.iter_mut().find(|t| t.id == tab_id)?;
+            add_last_column(tab, pane)
+        };
+        self.resize_all_panes();
+        self.refresh_open_pane_switcher();
+        log::info!("IPC: opened pane {} in tab {} without showing it", new_id, tab_id);
+        Some(Ok(new_id))
     }
 
     /// IPC: close a specific pane by ID. Returns true if found and closed.
@@ -449,11 +506,11 @@ impl KovaView {
         tabs[tab_idx].focused_pane = new_focus;
         let new_columns = tabs[tab_idx].num_visible_columns();
         tabs[tab_idx].scale_virtual_width(old_columns, new_columns);
-        let full = self.drawable_viewport();
+        let area_w = self.pane_area_width();
         let min_w = self.min_split_width_px();
-        tabs[tab_idx].clamp_scroll(full.width, min_w);
+        tabs[tab_idx].clamp_scroll(area_w, min_w);
         let tab = &mut tabs[tab_idx];
-        self.scroll_to_reveal_pane(tab, new_focus, full.width);
+        self.scroll_to_reveal_pane(tab, new_focus);
         drop(tabs);
         self.resize_all_panes();
         log::info!("IPC: closed pane {}", pane_id);
@@ -670,16 +727,16 @@ impl KovaView {
 
         // Focusing a minimized (hidden) pane restores it first — it has no
         // layout footprint, so focus alone would land on an invisible pane.
-        let full = self.drawable_viewport();
+        let area_w = self.pane_area_width();
         let min_w = self.min_split_width_px();
         if tabs[tab_idx].pane(pane_id).is_some_and(|p| p.minimized) {
-            tabs[tab_idx].restore_pane_adjust_virtual(pane_id, full.width, min_w);
+            tabs[tab_idx].restore_pane_adjust_virtual(pane_id, area_w, min_w);
             tabs[tab_idx].mark_all_dirty();
         }
         tabs[tab_idx].focused_pane = pane_id;
-        tabs[tab_idx].clamp_scroll(full.width, min_w);
+        tabs[tab_idx].clamp_scroll(area_w, min_w);
         let tab = &mut tabs[tab_idx];
-        self.scroll_to_reveal_pane(tab, pane_id, full.width);
+        self.scroll_to_reveal_pane(tab, pane_id);
         drop(tabs);
 
         self.ivars().active_tab.set(tab_idx);
@@ -862,13 +919,13 @@ impl KovaView {
     /// focused pane stay put, unless the focused pane is one of those moving:
     /// its tab then focuses another of its panes.
     pub fn ipc_move_panes(&self, pane_ids: &[PaneId], target: &MoveTarget) -> Result<MoveReport, MoveError> {
-        let full = self.drawable_viewport();
+        let area_w = self.pane_area_width();
         let min_w = self.min_split_width_px();
         let scale = self.backing_scale();
         let mut active = self.ivars().active_tab.get();
         let report = {
             let mut tabs = self.ivars().tabs.borrow_mut();
-            let report = move_panes_in(&mut tabs, &mut active, pane_ids, target, scale, full.width, min_w)?;
+            let report = move_panes_in(&mut tabs, &mut active, pane_ids, target, scale, area_w, min_w)?;
             if let Some(tab) = tabs.get(active) {
                 tab.mark_all_dirty();
             }
@@ -975,10 +1032,10 @@ impl KovaView {
         if !changed {
             return Some(false);
         }
-        let full = self.drawable_viewport();
+        let area_w = self.pane_area_width();
         let min_w = self.min_split_width_px();
-        self.cap_virtual_width(tab, full.width, min_w);
-        tab.clamp_scroll(full.width, min_w);
+        self.cap_virtual_width(tab, area_w, min_w);
+        tab.clamp_scroll(area_w, min_w);
         drop(tabs);
         self.resize_all_panes();
         self.mark_dirty();
@@ -1099,6 +1156,18 @@ mod tests {
         assert_eq!(r.tab_id, t2);
         assert_eq!(ids_of(&tabs[2]), vec![d, e]);
         assert_eq!(ids_of(&tabs[1]), vec![c]);
+    }
+
+    #[test]
+    fn a_pane_added_to_a_tab_is_its_last_column_and_takes_no_focus() {
+        let (mut tabs, [a, b, ..], mut fds) = three_tabs();
+        let (pane, fd) = Pane::capture(10, 2);
+        fds.push(fd);
+        tabs[0].virtual_width_override = 2000.0;
+        let new = add_last_column(&mut tabs[0], pane);
+        assert_eq!(ids_of(&tabs[0]), vec![a, b, new]);
+        assert_eq!(tabs[0].focused_pane, a);
+        assert_eq!(tabs[0].virtual_width_override, 3000.0, "the columns already there keep their width");
     }
 
     #[test]
@@ -1510,10 +1579,10 @@ mod tests {
             serde_json::json!({"ok": true, "data": [
                 {"id": t0_id, "window": 0, "tab_index": 0, "title": t0_title, "pane_count": 2,
                  "focused_pane_id": t0_focus, "active": true, "has_bell": false,
-                 "has_completion": false, "has_running": false},
+                 "has_completion": false, "has_running": false, "home": false},
                 {"id": t1_id, "window": 0, "tab_index": 1, "title": t1_title, "pane_count": 1,
                  "focused_pane_id": c_id, "active": false, "has_bell": true,
-                 "has_completion": false, "has_running": false},
+                 "has_completion": false, "has_running": false, "home": false},
             ]})
         );
     }

@@ -779,12 +779,19 @@ impl Surface {
     /// Something runs in this pane that a quit would cut (the working list,
     /// `w` in Cmd+P): see `at_work`.
     pub fn is_at_work(&self) -> bool {
+        // A shared server can leave an interactive Codex client without a
+        // matching session id. Its live title still tells us when it works.
+        let foreground = self.fg_process.borrow();
+        let has_agent = match foreground.as_ref() {
+            Some(p) if p.name == "codex" => !p.codex_batch,
+            _ => self.has_agent_session(),
+        };
         at_work(
             self.is_paused(),
             self.is_working(),
             self.has_background_work(),
-            self.agent_session.borrow().is_some(),
-            self.fg_process.borrow().is_some(),
+            has_agent,
+            foreground.is_some(),
         )
     }
 
@@ -1178,7 +1185,6 @@ fn new_terminal(cols: u16, rows: u16, config: &Config) -> Arc<RwLock<TerminalSta
     )))
 }
 
-/// What `inject_pending_command` writes: the line as is, plus Enter to run it.
 /// Whether a pane is at work. A paused pane is not: its agent was hung up.
 /// An agent is at work when it works (spinner, OSC 7501) or rests at its
 /// prompt while shells it started still run (Claude's registry says
@@ -1511,6 +1517,24 @@ mod tests {
             b"claude --resume abc '[Kova] Kova restarted: b1 (it'\\''s cut)'\r",
             "the notice rides on the resume line, quoted"
         );
+    }
+
+    #[test]
+    fn working_list_keeps_foreground_programs_and_busy_codex_without_a_session_id() {
+        let (surface, _reader) = super::Surface::capture(20, 4);
+        assert!(!surface.is_at_work());
+        surface.fg_process.replace(Some(super::ProcessInfo { name: "make".into(), version: None, codex_batch: false }));
+        assert!(surface.is_at_work());
+        surface.fg_process.replace(Some(super::ProcessInfo { name: "codex".into(), version: None, codex_batch: false }));
+        surface.terminal.write().title = Some("⠂ Review | project".into());
+        assert!(!surface.has_agent_session());
+        assert!(surface.is_at_work());
+        for title in [Some("Review | project"), Some("[ ! ] Action Required | Review | project"), None] {
+            surface.terminal.write().title = title.map(str::to_owned);
+            assert!(!surface.is_at_work(), "idle Codex with title {title:?}");
+        }
+        surface.fg_process.borrow_mut().as_mut().unwrap().codex_batch = true;
+        assert!(surface.is_at_work(), "codex exec runs without a spinner");
     }
 
     #[test]

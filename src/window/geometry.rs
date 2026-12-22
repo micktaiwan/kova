@@ -26,9 +26,7 @@ impl KovaView {
         let tabs = self.ivars().tabs.borrow();
         let idx = self.ivars().active_tab.get();
         if let Some(tab) = tabs.get(idx) {
-            let screen_w = self.drawable_viewport().width;
-            let vw = tab.virtual_width(screen_w, self.min_split_width_px());
-            self.panes_viewport_inner(tab.scroll_offset_x, vw, self.subject_strip_height(tab))
+            self.panes_viewport_for_tab(tab)
         } else {
             self.panes_viewport_inner(0.0, self.drawable_viewport().width, 0.0)
         }
@@ -36,16 +34,21 @@ impl KovaView {
 
     /// Viewport for panes using a tab reference (no extra borrow on tabs).
     pub(super) fn panes_viewport_for_tab(&self, tab: &crate::pane::Tab) -> PaneViewport {
-        let screen_w = self.drawable_viewport().width;
+        let inset = self.home_inset(tab);
+        let screen_w = self.drawable_viewport().width - inset;
         let vw = tab.virtual_width(screen_w, self.min_split_width_px());
-        self.panes_viewport_inner(tab.scroll_offset_x, vw, self.subject_strip_height(tab))
+        let mut vp = self.panes_viewport_inner(tab.scroll_offset_x, vw, self.subject_strip_height(tab));
+        vp.x += inset;
+        vp
     }
 
     /// Scroll the tab so that the given pane is visible on screen.
-    pub(super) fn scroll_to_reveal_pane(&self, tab: &mut Tab, pane_id: PaneId, screen_w: f32) {
-        let panes_vp = self.panes_viewport_for_tab(tab);
+    pub(super) fn scroll_to_reveal_pane(&self, tab: &mut Tab, pane_id: PaneId) {
+        let mut panes_vp = self.panes_viewport_for_tab(tab);
+        // Measured from where the panes start, not from under the column.
+        panes_vp.x -= self.home_inset(tab);
         if let Some(vp) = tab.viewport_for_pane(pane_id, panes_vp) {
-            tab.scroll_to_reveal(&vp, screen_w);
+            tab.scroll_to_reveal(&vp, self.pane_area_width());
         }
     }
 
@@ -69,7 +72,7 @@ impl KovaView {
         let tabs = self.ivars().tabs.borrow();
         let tab = tabs.get(self.ivars().active_tab.get())?;
         let strip_h = self.subject_strip_height(tab);
-        if py <= top || py > top + strip_h {
+        if py <= top || py > top + strip_h || px < self.home_inset(tab) {
             return None;
         }
         let vp = self.panes_viewport_for_tab(tab);
@@ -147,6 +150,9 @@ impl KovaView {
     pub(super) fn hit_test_dock_edge(&self, px: f32, py: f32) -> Option<DockDrag> {
         let tabs = self.ivars().tabs.borrow();
         let tab = tabs.get(self.ivars().active_tab.get())?;
+        if px < self.home_inset(tab) {
+            return None;
+        }
         let vp = self.panes_viewport_for_tab(tab);
         let tolerance = 4.0 * self.backing_scale();
         let mut found = None;
@@ -207,6 +213,9 @@ impl KovaView {
         let tabs = self.ivars().tabs.borrow();
         let idx = self.ivars().active_tab.get();
         let tab = tabs.get(idx)?;
+        if px < self.home_inset(tab) {
+            return None;
+        }
         let vp = self.panes_viewport_for_tab(tab);
         let mut seps = Vec::new();
         tab.collect_separator_info(vp, &mut seps);
@@ -311,14 +320,23 @@ impl KovaView {
         appkit_input::event_to_pixel(self, event)
     }
 
+    /// The pane drawn at this pixel. A pane scrolled under the home column is
+    /// not there: the column covers it.
+    pub(super) fn pane_under<'a>(&self, tab: &'a Tab, px: f32, py: f32) -> Option<(&'a Pane, PaneViewport)> {
+        if px < self.home_inset(tab) {
+            return None;
+        }
+        // Viewport is already in screen space (x: -scroll_offset_x), so use px directly
+        tab.hit_test(px, py, self.panes_viewport_for_tab(tab))
+    }
+
     /// Hit-test: find which pane is under the mouse event (in active tab).
     pub(super) fn pane_at_event(&self, event: &NSEvent) -> Option<(&Pane, PaneViewport)> {
         let tabs = self.ivars().tabs.borrow();
         let idx = self.ivars().active_tab.get();
         let tab = tabs.get(idx)?;
         let (px, py) = self.event_to_pixel(event);
-        // Viewport is already in screen space (x: -scroll_offset_x), so use px directly
-        let (pane, vp) = tab.hit_test(px, py, self.panes_viewport_for_tab(tab))?;
+        let (pane, vp) = self.pane_under(tab, px, py)?;
         Some((unsafe { &*(pane as *const Pane) }, vp))
     }
 

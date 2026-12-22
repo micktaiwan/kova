@@ -1,6 +1,6 @@
 ---
 name: kova
-description: "Drive Kova, a native macOS terminal (Rust + Metal), from Claude Code: open a split or a tab and run a command in it, list panes and the Claude Code, Codex, Pi, omp or tazu sessions they hold, read a pane (its whole conversation, not just the screen), send keys, wait for a command to finish, trigger any keyboard shortcut, follow focus changes, post a notification, ask the user a question on a card (one line, or a decision card with context blocks and named buttons, including a button that authorizes one exact Slack send), show a native view of cards, tables and charts docked in your own pane whose button clicks come back to you (`kova ui`). Use when: 'open a pane', 'new tab', 'run X in another pane', 'split', 'list the panes', 'read pane N', 'merge pane N', 'what is running in my terminal', 'ask me when you need an answer', when the user must decide on something with its context (a draft to post, several items to approve), when results are better shown as a table, chart or list of cards than as text, or when a task needs a terminal the user can see."
+description: "Drive Kova, the user's macOS terminal: open a split or tab and run a command in it, list and read panes and the agent sessions they hold, wait for a command, ask the user a question or a decision on a card (`kova ask`), show cards, tables or charts in a native view (`kova ui`). Use when a task names a pane, tab or split ('read pane N'), needs a terminal the user can see, or needs their answer."
 ---
 
 # Kova — a scriptable terminal
@@ -53,7 +53,11 @@ printf '%s\n' '{"cmd":"list-panes"}' | nc -U "$KOVA_SOCKET"
   macOS's `comm` is the bare process name (`kova`), not `/Applications/Kova.app/Contents/MacOS/kova`,
   so a `'/kova$'` match finds nothing, every iteration is skipped, `$S` comes out empty and the next
   call fails on the socket instead of on the discovery.
-- **To find the panes that show X, one call — not a hand-written loop**:
+- **"Which pane talks about X?"** (what was said in it, not only its title):
+  `printf '%s\n' '{"cmd":"find-panes","query":"invoice export"}' | nc -U "$KOVA_SOCKET" | jq .data`.
+  Every word must be there. It answers in a fraction of a second: open panes ranked, the one that says it
+  most first, with `session_id` and a `snippet`, then the closed conversations (`docs/ipc.md`).
+- **To find the panes whose title, directory or name shows X (a regex, every live Kova), one call — not a hand-written loop**:
   `python3 ~/projects/perso/kova/scripts/find-panes.py '<regex>' ['<regex>' ...]` (several keywords: a pane matching any is listed) matches the title, cwd,
   conversation name and subject of every live Kova's panes and prints
   `socket | pane | tab | agent | name | title | cwd` (`--json` for the raw pane objects). It
@@ -93,7 +97,8 @@ printf '%s\n' '{"cmd":"list-panes"}' | nc -U "$KOVA_SOCKET"
 
 | Goal | Command |
 |---|---|
-| Split the focused pane | `{"cmd":"split","direction":"horizontal"}` (side by side, the default) or `"vertical"` (stacked) → `pane_id`. `split` takes only `direction`, `command`, `cwd`: a `pane_id` is refused (`unknown field pane_id`). To split inside a given tab or next to a given pane, `{"cmd":"focus-pane","pane_id":N}` first, then `split` (it steals the focus; `focus-pane` back afterwards) |
+| Split the focused pane | `{"cmd":"split","direction":"horizontal"}` (side by side, the default) or `"vertical"` (stacked) → `pane_id`. A `pane_id` is refused (`unknown field pane_id`): next to a given pane, `{"cmd":"focus-pane","pane_id":N}` first, then `split` (it steals the focus; `focus-pane` back afterwards) |
+| Open a pane in another tab, without showing it | `{"cmd":"split","tab_id":N,"cwd":"/abs/path","command":"…","run":true}` → `pane_id`, `tab_id`: last column of tab N, the user's screen and keyboard untouched. `run` presses Enter after `command`. `unknown field "tab_id"` = the running Kova is older than this: only its relaunch, by the user, brings it |
 | New tab | `{"cmd":"new-tab","cwd":"/abs/path","command":"…"}` → `tab_id`, `pane_id` (`command` is only **typed** at the prompt, without Enter, exactly like `split`: see the trap below) |
 | List panes / tabs | `{"cmd":"list-panes"}`, `{"cmd":"list-tabs"}` |
 | Read a pane's screen | `{"cmd":"get-pane-content","panes":[42],"mode":"visible"}` (the field is `panes`, a list or `"all"`, not `pane_id`; `mode` is `visible`, `scrollback` or `all`; the answer is `{"ok":true,"data":{"panes":[ … ]}}`, where `data` is an object keyed `panes`, not the list — see [Reading `get-pane-content`](#reading-get-pane-content); each entry is `{id, text, cursor, cols, rows}`, or `{id, error:"not found"}` when the pane closed meanwhile, so read `text` through `.get`) |
@@ -112,6 +117,7 @@ printf '%s\n' '{"cmd":"list-panes"}' | nc -U "$KOVA_SOCKET"
 | Follow changes live | `{"cmd":"subscribe","events":["focus","pane-working"]}` |
 | Anchors | `set-anchor`, `clear-anchors` |
 | Subjects (the boxes of `Cmd+P`) | `{"cmd":"list-subjects"}`, `{"cmd":"set-pane-subject","pane_id":42,"subject":"auth"}` (`null` takes it out), `rename-subject`, `delete-subject`, `set-subject-color` (`"color"` 0..5) (all by `tab_id` + `name`) |
+| Home tab (always `Cmd+1`) | `{"cmd":"set-home-tab","tab_id":3}` (`null` unmarks), `{"cmd":"set-home-topics","topics":[…]}`, `{"cmd":"get-home"}`: § "The home tab" |
 | Reload the config | `{"cmd":"reload-config"}` |
 | Read or set the automatic pause of idle agents | `{"cmd":"auto-pause"}` reads; `{"cmd":"auto-pause","enabled":true,"hours":2}` sets either or both and saves them to `config.toml` → `{"enabled":true,"hours":2.0}` |
 | Read the frame counters (display performance) | `{"cmd":"frame-stats"}`; `{"cmd":"frame-stats","reset":true}` reads then zeroes them → tick and frame timings, frames presented / skipped / dropped, `causes` (why each frame was drawn), `panes_rebuilt`, `panes_reused`, `pane_bytes`, `overlay_bytes`, `spikes` (last 32 ticks or renders of 1 s or more, with local time, `slept` when the Mac slept during the call, and for a tick the slow `phases` that took the time) |
@@ -121,7 +127,7 @@ printf '%s\n' '{"cmd":"list-panes"}' | nc -U "$KOVA_SOCKET"
   for everything else (`navigate-left`, `minimize-pane`, `repaint-pane`, `break-pane`…) and acts on
   the focused pane; some actions open an overlay that then waits for keyboard input (`rename-tab`,
   `open-search`, `merge-tab`, `open-pane-switcher`…).
-- **`command` on `split` and `new-tab` is typed, never run.** The line waits at the new shell's
+- **`command` on `split` and `new-tab` is typed, not run**, unless `split` has `"run":true`. The line waits at the new shell's
   prompt for review, with no Enter (that is what `ask` relies on to leave a `claude --resume` line
   on screen). Two consequences: the pane looks idle and holds no child process until you press it
   yourself, and a `send-keys` sent next lands **on the same line** — a `command` of `claude` plus a
@@ -226,11 +232,12 @@ Several fields come back as an explicit JSON `null`, never an omitted key: `agen
 Each pane carries `id`, `window`, `tab`, `cwd`, `title`, `focused`, `pid`, `child_processes`,
 `is_idle` (no child process: free for a new command), `minimized`, and:
 
-- `working`: the app in the pane is generating or running a tool, read from the Braille spinner
-  Claude Code puts in its terminal title.
-- `background_work`: the agent rests at its prompt while shells it started still run (Claude's
-  registry says `shell`). Not counted in `working`: a list of the panes "that are working" needs
-  `working or background_work`, plus panes with no agent where a program holds the foreground.
+- `working` tracks activity from the live terminal title spinner (Claude Code or Codex)
+  or a program reporting `state=working` over OSC 7501.
+- `background_work` means the agent rests at its prompt while shells it started still run
+  (Claude's registry says `shell`). Cmd+P → `w` includes either kind of work and foreground
+  programs such as `make` or `codex exec`. An idle interactive Codex client stays out of
+  the list even when `agent` is null because Kova could not identify the conversation.
 - `awaiting`, `awaiting_since`, `awaiting_seen`: the pane declared it waits for the user (see
   `set-pane-status`), since when, and whether it has already been looked at on this Mac since. A
   client walking waiting panes must honor `awaiting_seen`, or it offers panes already read.
@@ -330,6 +337,28 @@ has `pane_ids: []`. A subject belongs to its tab: the same name in two tabs is t
 creates the subject in the pane's tab when the name is new (`created: true`), and moves a pane that sits away from the subject's members right after the last one; a merge by `rename-subject` does the same for the renamed panes. `delete-subject`
 asks nothing, unlike `Cmd+⌫` in `Cmd+P`: the panes stay open, out of any box. To follow changes,
 `subscribe` to `subjects`: each event carries the whole list again.
+
+## The home tab
+
+One tab can be the home tab (`list-tabs` → `home: true`): always first, so `Cmd+1` shows it, with a
+single pane and a column on its left. The column lists the pane the user just left, the topics the
+tab's agent declared, and the panes waiting unseen. A click on a row goes to that pane.
+
+If you are the agent of that tab, declare your topics each time what you talk about changes, before
+ending your turn, whole list each time:
+
+```bash
+printf '%s' '{"cmd":"set-home-topics","topics":[{"label":"Search bug: tests to approve","session_id":"<claude_session_id>","current":true},{"label":"Billing","session_id":"<id>"}]}' | nc -U "$KOVA_SOCKET"
+```
+
+- Take `session_id` from `list-panes`: `agent_session_id`, or `dormant_session_id` for a pane asleep.
+  `pane_id` works too, for a pane with no conversation. 12 topics at most, one `current`, labels are
+  cut at 80 characters.
+- Read `unresolved` in the answer: those labels name a conversation no open pane has.
+- It never moves the user's screen. `get-home` returns the rows as shown.
+- **`split` without `tab_id` fails while the user is on the home tab** (it acts on the tab on
+  screen). Give the `tab_id` of the right tab: nothing moves on screen.
+- `close-pane`, `close-tab`, `merge-tab` and `move-pane` refuse to touch it.
 
 ## Anchors and bookmarks, as the user sees them
 

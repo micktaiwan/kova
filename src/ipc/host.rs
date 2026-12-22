@@ -64,6 +64,8 @@ pub struct TabInfo {
     pub has_bell: bool,
     pub has_completion: bool,
     pub has_running: bool,
+    /// The home tab. Kova.app only: a library host has none.
+    pub home: bool,
 }
 
 /// The JSON of one `list-tabs` entry.
@@ -79,6 +81,7 @@ pub fn tab_json(tab: &TabInfo) -> serde_json::Value {
         "has_bell": tab.has_bell,
         "has_completion": tab.has_completion,
         "has_running": tab.has_running,
+        "home": tab.home,
     })
 }
 
@@ -579,6 +582,7 @@ mod tests {
                     has_bell: i == 1,
                     has_completion: false,
                     has_running: true,
+                    home: false,
                 });
             }
         }
@@ -726,8 +730,8 @@ mod tests {
             reply(&host, r#"{"cmd":"list-tabs"}"#),
             concat!(
                 r#"{"data":["#,
-                r#"{"active":true,"focused_pane_id":1,"has_bell":false,"has_completion":false,"has_running":true,"id":10,"pane_count":1,"tab_index":0,"title":"t10","window":0},"#,
-                r#"{"active":false,"focused_pane_id":2,"has_bell":true,"has_completion":false,"has_running":true,"id":11,"pane_count":1,"tab_index":1,"title":"t11","window":0}"#,
+                r#"{"active":true,"focused_pane_id":1,"has_bell":false,"has_completion":false,"has_running":true,"home":false,"id":10,"pane_count":1,"tab_index":0,"title":"t10","window":0},"#,
+                r#"{"active":false,"focused_pane_id":2,"has_bell":true,"has_completion":false,"has_running":true,"home":false,"id":11,"pane_count":1,"tab_index":1,"title":"t11","window":0}"#,
                 r#"],"ok":true}"#
             )
         );
@@ -805,6 +809,10 @@ mod tests {
             r#"{"cmd":"reload-config"}"#,
             r#"{"cmd":"subscribe"}"#,
             r#"{"cmd":"list-subjects"}"#,
+            r#"{"cmd":"set-home-tab","tab_id":1}"#,
+            r#"{"cmd":"set-home-topics","topics":[]}"#,
+            r#"{"cmd":"get-home"}"#,
+            r#"{"cmd":"find-panes","query":"x"}"#,
             r#"{"cmd":"set-pane-subject","pane_id":1,"subject":"x"}"#,
             r#"{"cmd":"rename-subject","tab_id":1,"name":"x","new_name":"y"}"#,
             r#"{"cmd":"delete-subject","tab_id":1,"name":"x"}"#,

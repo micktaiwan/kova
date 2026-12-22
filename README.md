@@ -122,7 +122,7 @@ focus_border_color = [0.4, 0.6, 1.0]
 | Cmd+E | Vertical split at root (full-height column) |
 | Cmd+Shift+E | Horizontal split at root (full-width row) |
 | Cmd+Shift+[ / ] | Previous/next tab |
-| Cmd+1..9 | Jump to tab |
+| Cmd+1..9 | Jump to tab (Cmd+1 is the [home tab](docs/home-tab-spec.md) when there is one) |
 | Cmd+Option+Arrows | Navigate between splits (cross-tab) |
 | Cmd+Shift+Arrows | Swap pane with neighbor |
 | Cmd+Ctrl+Shift+Arrows | Reparent pane (move to adjacent column) |

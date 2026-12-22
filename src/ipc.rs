@@ -39,11 +39,15 @@ pub enum PaneFilter {
 
 /// A command received from an IPC client.
 pub enum IpcCommand {
-    /// Create a new split in the focused pane of the active window.
+    /// Create a new split in the focused pane of the active window, or, with
+    /// `tab_id`, a last column in that tab without showing it.
     Split {
         direction: String,
         cmd: Option<String>,
         cwd: Option<String>,
+        tab_id: Option<u32>,
+        /// Press Enter after `cmd` once the shell is ready.
+        run: bool,
     },
     /// List all panes across all windows.
     ListPanes,
@@ -242,6 +246,15 @@ pub enum IpcCommand {
     /// Every subject of every tab, with the panes filed under it, in the order
     /// Cmd+P draws them.
     ListSubjects,
+    /// Make a tab the home tab (`docs/home-tab-spec.md`), or unmark it.
+    SetHomeTab { tab_id: Option<u32> },
+    /// What the home tab's agent is talking about: the whole list.
+    SetHomeTopics(Vec<crate::home::Topic>),
+    /// The home tab and its column, as shown.
+    GetHome,
+    /// Which panes, and which closed conversations, talk about `query`
+    /// (`crate::pane_search`). Answered from a worker thread.
+    FindPanes { query: String, limit: usize },
     /// File a pane under a subject of its tab, created when the tab has none by
     /// that name (Cmd+Right / Cmd+Shift+Right). `subject: None` takes it out of
     /// its subject, as Cmd+Left does.
@@ -278,6 +291,8 @@ pub fn command_recv_timeout(cmd: &IpcCommand) -> std::time::Duration {
             // the timeout response itself before the connection gives up.
             std::time::Duration::from_millis(timeout_ms.saturating_add(2_000))
         }
+        // The first search of a machine reads every transcript.
+        IpcCommand::FindPanes { .. } => std::time::Duration::from_secs(60),
         _ => std::time::Duration::from_secs(10),
     }
 }
@@ -727,7 +742,7 @@ fn dispatch(tx: &mpsc::Sender<IpcRequest>, cmd: IpcCommand) -> IpcResponse {
 /// `parse_pane_content_args` for the two pane-content commands).
 fn allowed_fields(cmd: &str) -> Option<&'static [&'static str]> {
     Some(match cmd {
-        "split" => &["direction", "command", "cwd"],
+        "split" => &["direction", "command", "cwd", "tab_id", "run"],
         "list-panes" => &[],
         "close-pane" => &["pane_id"],
         "send-keys" => &["pane_id", "text"],
@@ -776,6 +791,10 @@ fn allowed_fields(cmd: &str) -> Option<&'static [&'static str]> {
         "update-ask" => &["id", "session_id", "card", "message"],
         "withdraw-ask" => &["id", "session_id"],
         "list-subjects" => &[],
+        "set-home-tab" => &["tab_id"],
+        "set-home-topics" => &["topics"],
+        "get-home" => &[],
+        "find-panes" => &["query", "limit"],
         "set-pane-subject" => &["pane_id", "subject"],
         "rename-subject" => &["tab_id", "name", "new_name"],
         "delete-subject" => &["tab_id", "name"],
@@ -956,10 +975,26 @@ pub(crate) fn parse_command(line: &str) -> Result<IpcCommand, String> {
                     return Err(format!("cwd does not exist or is not a directory: {}", p));
                 }
             }
+            let tab_id = match v.get("tab_id") {
+                None => None,
+                Some(_) => Some(required_u32(&v, "tab_id")?),
+            };
+            if tab_id.is_some() && direction == "vertical" {
+                return Err("with \"tab_id\" the pane is a new column: \"direction\" can only be horizontal".to_string());
+            }
+            let run = match v.get("run") {
+                None => false,
+                Some(r) => r.as_bool().ok_or_else(|| "\"run\" must be a boolean".to_string())?,
+            };
+            if run && cmd_str.is_none() {
+                return Err("\"run\" needs a \"command\"".to_string());
+            }
             Ok(IpcCommand::Split {
                 direction,
                 cmd: cmd_str,
                 cwd,
+                tab_id,
+                run,
             })
         }
         "list-panes" => Ok(IpcCommand::ListPanes),
@@ -1463,6 +1498,26 @@ pub(crate) fn parse_command(line: &str) -> Result<IpcCommand, String> {
             Ok(IpcCommand::UpdateAsk { id, session_id, card: card.unwrap_or_default(), message })
         }
         "list-subjects" => Ok(IpcCommand::ListSubjects),
+        "set-home-tab" => {
+            // Required, so a forgotten field never reads as "unmark it".
+            if v.get("tab_id").is_none() {
+                return Err("missing \"tab_id\" field (null unmarks the home tab)".to_string());
+            }
+            Ok(IpcCommand::SetHomeTab { tab_id: optional_u32(&v, "tab_id")? })
+        }
+        "set-home-topics" => Ok(IpcCommand::SetHomeTopics(crate::home::parse_topics(v.get("topics"))?)),
+        "get-home" => Ok(IpcCommand::GetHome),
+        "find-panes" => {
+            let query = v.get("query").and_then(|q| q.as_str()).unwrap_or_default().trim().to_string();
+            if crate::claude_history::split_terms(&query).is_empty() {
+                return Err("\"query\" must be a non-empty string".to_string());
+            }
+            let limit = optional_u32(&v, "limit")?.map_or(crate::pane_search::DEFAULT_LIMIT, |n| n as usize);
+            if !(1..=crate::pane_search::MAX_LIMIT).contains(&limit) {
+                return Err(format!("\"limit\" must be between 1 and {}", crate::pane_search::MAX_LIMIT));
+            }
+            Ok(IpcCommand::FindPanes { query, limit })
+        }
         "set-pane-subject" => {
             let pane_id = required_u32(&v, "pane_id")?;
             // Required, so a forgotten field never reads as "take it out".
@@ -2069,6 +2124,22 @@ mod tests {
         .is_ok());
         // `split`/`new-tab` use `command`, not `cmd`, for the shell command.
         assert!(parse_command(r#"{"cmd":"split","direction":"vertical","command":"ls"}"#).is_ok());
+        assert!(matches!(
+            parse_command(r#"{"cmd":"split","command":"ls"}"#),
+            Ok(IpcCommand::Split { tab_id: None, run: false, .. })
+        ));
+        assert!(matches!(
+            parse_command(r#"{"cmd":"split","tab_id":4,"command":"ls","run":true}"#),
+            Ok(IpcCommand::Split { tab_id: Some(4), run: true, .. })
+        ));
+        for refused in [
+            r#"{"cmd":"split","tab_id":"4"}"#,
+            r#"{"cmd":"split","tab_id":4,"direction":"vertical"}"#,
+            r#"{"cmd":"split","tab_id":4,"run":true}"#,
+            r#"{"cmd":"split","command":"ls","run":"yes"}"#,
+        ] {
+            assert!(parse_command(refused).is_err(), "{refused}");
+        }
         assert!(parse_command(r#"{"cmd":"list-panes"}"#).is_ok());
     }
 
@@ -2345,6 +2416,32 @@ mod tests {
             err(r#"{"cmd":"bogus","whatever":1}"#),
             "unknown command: bogus"
         );
+    }
+
+    #[test]
+    fn the_home_tab_commands_parse_and_never_guess() {
+        assert!(matches!(
+            parse_command(r#"{"cmd":"set-home-tab","tab_id":3}"#),
+            Ok(IpcCommand::SetHomeTab { tab_id: Some(3) })
+        ));
+        assert!(matches!(
+            parse_command(r#"{"cmd":"set-home-tab","tab_id":null}"#),
+            Ok(IpcCommand::SetHomeTab { tab_id: None })
+        ));
+        assert!(parse_command(r#"{"cmd":"set-home-tab"}"#).is_err_and(|e| e.contains("missing")));
+        assert!(matches!(
+            parse_command(r#"{"cmd":"set-home-topics","topics":[{"label":"a","pane_id":2}]}"#),
+            Ok(IpcCommand::SetHomeTopics(t)) if t[0].pane_id == Some(2)
+        ));
+        assert!(parse_command(r#"{"cmd":"set-home-topics"}"#).is_err());
+        assert!(matches!(parse_command(r#"{"cmd":"get-home"}"#), Ok(IpcCommand::GetHome)));
+        assert!(matches!(
+            parse_command(r#"{"cmd":"find-panes","query":" a b "}"#),
+            Ok(IpcCommand::FindPanes { query, limit: crate::pane_search::DEFAULT_LIMIT }) if query == "a b"
+        ));
+        for bad in [r#"{"cmd":"find-panes"}"#, r#"{"cmd":"find-panes","query":" , "}"#, r#"{"cmd":"find-panes","query":"a","limit":0}"#] {
+            assert!(parse_command(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

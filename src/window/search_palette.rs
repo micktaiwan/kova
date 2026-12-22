@@ -692,7 +692,8 @@ fn open_pane_in_tab_for_cwd(cwd: &str, config: &crate::config::Config, command: 
         let tab_id = {
             let tabs = view.ivars().tabs.borrow();
             let mut found = None;
-            for tab in tabs.iter() {
+            // The home tab takes no second pane, whatever its directory.
+            for tab in tabs.iter().filter(|t| t.home.is_none()) {
                 let mut hit = false;
                 tab.for_each_pane(&mut |pane| {
                     if pane.cwd().as_deref() == Some(cwd) {
@@ -719,6 +720,7 @@ fn open_pane_in_tab_for_cwd(cwd: &str, config: &crate::config::Config, command: 
             SplitDirection::Horizontal,
             Some(cwd),
             command.map(str::to_string),
+            false,
         );
         if let Some(pane_id) = spawned {
             view.run_pending_command_in(pane_id);
@@ -827,7 +829,7 @@ impl KovaView {
     ///   3. else a new tab on that directory.
     /// The resume line is typed and run: picking the hit already said which
     /// conversation to bring back.
-    fn open_archived_session(
+    pub(super) fn open_archived_session(
         &self,
         agent: crate::agent_session::Agent,
         session_id: &str,
@@ -926,7 +928,7 @@ impl KovaView {
                 found
             };
             let pane_id = already_there
-                .or_else(|| self.ipc_split(config, SplitDirection::Horizontal, cwd_opt, Some(command)));
+                .or_else(|| self.ipc_split(config, SplitDirection::Horizontal, cwd_opt, Some(command), false));
             if let Some(id) = pane_id {
                 self.run_pending_command_in(id);
             }

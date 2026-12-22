@@ -2,7 +2,10 @@ mod attention;
 use attention::{do_history_step, pane_history_state};
 pub(crate) mod dock_view;
 mod duplicates;
+mod find_panes;
+pub use find_panes::find_panes;
 mod geometry;
+pub mod home_column;
 mod ipc_handlers;
 pub(crate) mod overlays;
 pub use ipc_handlers::{IpcMergeTabResult, IpcSwapPaneResult, MoveError, MoveTarget, SubjectError};
@@ -114,6 +117,18 @@ pub struct KovaViewIvars {
     /// Subject (its tab, its name) targeted by the strip's right-click color menu.
     color_menu_subject: RefCell<Option<(TabId, String)>>,
     drag_tab: Cell<Option<DragTabState>>,
+    /// The home tab's column (`home_column`), as last read, and when.
+    home_rows: RefCell<Arc<Vec<crate::home::Row>>>,
+    home_read_at: Cell<Option<std::time::Instant>>,
+    /// The pane the user was in when it was last read.
+    home_here: Cell<Option<PaneId>>,
+    /// Whether every tab of this window has the column (`tick_home`).
+    home_everywhere: Cell<bool>,
+    /// The row of that column under the pointer, when a click acts on it.
+    home_hovered: Cell<Option<usize>>,
+    home_on_cross: Cell<bool>,
+    /// A closed conversation being looked up, to reopen it (`home_column`).
+    home_reopen: RefCell<Option<home_column::Lookup>>,
     /// URL currently hovered (pane_id, per-row segments [(row, col_start, col_end)], url) — set by mouseMoved when Cmd held
     hovered_url: RefCell<Option<(PaneId, Vec<(usize, u16, u16)>, String)>>,
     /// Whether Cmd key is currently held (for URL hover detection)
@@ -165,6 +180,8 @@ pub struct KovaViewIvars {
     bookmark_keys: RefCell<std::collections::HashSet<String>>,
     /// Native views docked in panes (`dock_view`), by pane.
     docks: RefCell<dock_view::Docks>,
+    /// What the docked views sit in, so none shows over the home column.
+    dock_clip: RefCell<Option<Retained<objc2_app_kit::NSView>>>,
     /// Keys of the saved anchors, read by the same per-frame test as
     /// `bookmark_keys`. Kept apart because the two lists mean different things
     /// and are written by different gestures — an anchor also arrives from
@@ -657,7 +674,7 @@ define_class!(
             if lock != ScrollAxisLock::Vertical && is_trackpad {
                 let dx = event.scrollingDeltaX();
                 if dx != 0.0 {
-                    let screen_w = self.drawable_viewport().width;
+                    let screen_w = self.pane_area_width();
                     let min_w = self.min_split_width_px();
                     let mut tabs = ivars.tabs.borrow_mut();
                     let idx = ivars.active_tab.get();
@@ -704,6 +721,10 @@ define_class!(
                 return;
             }
 
+            if self.click_home_column(px, py) {
+                return;
+            }
+
             // Click on the minimized-panes counter (global status bar) → open switcher
             if let Some(renderer) = self.ivars().renderer.get() {
                 if let Some((zx, zy, zw, zh)) = renderer.read().minimized_counter_zone {
@@ -745,13 +766,13 @@ define_class!(
                     let mut tabs = self.ivars().tabs.borrow_mut();
                     let idx = self.ivars().active_tab.get();
                     if let Some(tab) = tabs.get_mut(idx) {
-                        let full = self.drawable_viewport();
+                        let area_w = self.pane_area_width();
                         let min_w = self.min_split_width_px();
-                        tab.restore_pane_adjust_virtual(pane_id, full.width, min_w);
+                        tab.restore_pane_adjust_virtual(pane_id, area_w, min_w);
                         tab.focused_pane = pane_id;
                         tab.mark_all_dirty();
-                        tab.clamp_scroll(full.width, min_w);
-                        self.scroll_to_reveal_pane(tab, pane_id, full.width);
+                        tab.clamp_scroll(area_w, min_w);
+                        self.scroll_to_reveal_pane(tab, pane_id);
                     }
                     drop(tabs);
                     self.resize_all_panes();
@@ -811,7 +832,12 @@ define_class!(
                     }
                 }
                 if let Some(target) = self.tab_index_at_x(px) {
-                    if target != drag.tab_index {
+                    // The home tab stays first: neither dragged nor pushed.
+                    let pinned = {
+                        let tabs = self.ivars().tabs.borrow();
+                        [drag.tab_index, target].iter().any(|&i| tabs.get(i).map_or(true, |t| t.home.is_some()))
+                    };
+                    if target != drag.tab_index && !pinned {
                         let mut tabs = self.ivars().tabs.borrow_mut();
                         tabs.swap(drag.tab_index, target);
                         drop(tabs);
@@ -908,6 +934,11 @@ define_class!(
             self.request_frame();
         }
 
+        #[unsafe(method(homeTabToggled:))]
+        fn home_tab_toggled(&self, _sender: &objc2_app_kit::NSMenuItem) {
+            self.toggle_home_tab(self.ivars().color_menu_tab.get());
+        }
+
         #[unsafe(method(tabColorSelected:))]
         fn tab_color_selected(&self, sender: &objc2_app_kit::NSMenuItem) {
             const PALETTE_SIZE: isize = 6;
@@ -973,6 +1004,7 @@ define_class!(
         /// must not follow it outside.
         #[unsafe(method(mouseExited:))]
         fn mouse_exited(&self, _event: &NSEvent) {
+            self.set_home_hover(None);
             if self.ivars().drag_separator.get().is_none() && self.ivars().drag_dock.get().is_none() {
                 NSCursor::arrowCursor().set();
             }
@@ -1030,6 +1062,13 @@ impl KovaView {
             color_menu_tab: Cell::new(0),
             color_menu_subject: RefCell::new(None),
             drag_tab: Cell::new(None),
+            home_rows: RefCell::new(Arc::new(Vec::new())),
+            home_read_at: Cell::new(None),
+            home_here: Cell::new(None),
+            home_everywhere: Cell::new(false),
+            home_hovered: Cell::new(None),
+            home_on_cross: Cell::new(false),
+            home_reopen: RefCell::new(None),
             hovered_url: RefCell::new(None),
             cmd_held: Cell::new(false),
             url_hover_tracker: RefCell::new(crate::input::HoverTracker::default()),
@@ -1052,6 +1091,7 @@ impl KovaView {
             transient_status: RefCell::new(None),
             bookmark_keys: RefCell::new(crate::bookmarks::keys(&crate::bookmarks::load().items)),
             docks: RefCell::new(std::collections::HashMap::new()),
+            dock_clip: RefCell::new(None),
             anchor_keys: RefCell::new(crate::anchors::keys(&crate::anchors::load().items)),
             duplicate_session: Cell::new(None),
             accepted_duplicates: RefCell::new(std::collections::HashSet::new()),
@@ -1261,11 +1301,14 @@ impl KovaView {
     /// behind from a previous position.
     fn update_pointer_cursor(&self, event: &NSEvent) {
         let (px, py) = self.event_to_pixel(event);
+        let on_home_row = self.hover_home_column(px, py);
         #[allow(deprecated)]
         match self.separator_cursor_at(px, py) {
             Some(SeparatorAxis::Vertical) => NSCursor::resizeLeftRightCursor().set(),
             Some(SeparatorAxis::Horizontal) => NSCursor::resizeUpDownCursor().set(),
-            None if self.ivars().hovered_url.borrow().is_some() => NSCursor::pointingHandCursor().set(),
+            None if self.ivars().hovered_url.borrow().is_some() || on_home_row => {
+                NSCursor::pointingHandCursor().set()
+            }
             None => NSCursor::arrowCursor().set(),
         }
     }
@@ -1282,6 +1325,9 @@ impl KovaView {
         let tabs = self.ivars().tabs.borrow();
         let tab = tabs.get(self.ivars().active_tab.get())?;
         if tab.columns.len() < 2 && tab.columns.first().map_or(true, |c| c.panes.len() == 1) {
+            return None;
+        }
+        if px < self.home_inset(tab) {
             return None;
         }
         let vp = self.panes_viewport_for_tab(tab);
@@ -1314,7 +1360,7 @@ impl KovaView {
     fn url_hover_stamp_at(&self, px: f32, py: f32) -> Option<crate::input::HoverStamp> {
         let tabs = self.ivars().tabs.borrow();
         let tab = tabs.get(self.ivars().active_tab.get())?;
-        let (pane, vp) = tab.hit_test(px, py, self.panes_viewport_for_tab(tab))?;
+        let (pane, vp) = self.pane_under(tab, px, py)?;
         let term = pane.terminal.read();
         Some(crate::input::HoverStamp::of(
             &term,
@@ -1357,9 +1403,7 @@ impl KovaView {
             Some(t) => t,
             None => return,
         };
-        let panes_vp = self.panes_viewport_for_tab(tab);
-        // Viewport is already in screen space (x: -scroll_offset_x), so use px directly
-        let hit = tab.hit_test(px, py, panes_vp);
+        let hit = self.pane_under(tab, px, py);
         let (pane, vp) = match hit {
             Some((p, v)) => (unsafe { &*(p as *const Pane) }, v),
             None => {
@@ -1721,7 +1765,11 @@ impl KovaView {
             Action::MergeTab => self.do_merge_tab(),
             Action::MergeWindow => self.do_merge_window(),
 
-            Action::SwitchTab(idx) => self.do_switch_tab(*idx),
+            Action::SwitchTab(idx) => {
+                if *idx != 0 || !self.go_home_elsewhere() {
+                    self.do_switch_tab(*idx);
+                }
+            }
             Action::MinimizePane => self.do_minimize_pane(),
             Action::RestoreLastMinimized => self.do_restore_last_minimized(),
             Action::Navigate(dir) => self.do_navigate(*dir),
@@ -1736,26 +1784,28 @@ impl KovaView {
                     if tab.adjust_ratio_directional(focused_id, *delta, *axis)
                         || tab.adjust_ratio_nearest(focused_id, *delta, *axis)
                     {
-                        let full = self.drawable_viewport();
+                        let area_w = self.pane_area_width();
                         let min_w = self.min_split_width_px();
-                        self.cap_virtual_width(tab, full.width, min_w);
-                        tab.clamp_scroll(full.width, min_w);
-                        self.scroll_to_reveal_pane(tab, focused_id, full.width);
-                        self.set_resize_feedback("Ratio", tab, full.width, min_w);
+                        self.cap_virtual_width(tab, area_w, min_w);
+                        tab.clamp_scroll(area_w, min_w);
+                        self.scroll_to_reveal_pane(tab, focused_id);
+                        self.set_resize_feedback("Ratio", tab, area_w, min_w);
                         drop(tabs);
                         self.resize_all_panes();
                     }
                 }
             }
+            // One pane beside a fixed column: no width to give or take.
+            Action::EdgeGrow(_) if self.home_on_screen() => {}
             Action::EdgeGrow(delta) => {
                 // Mode 3: edge grow — only focused pane changes size, virtual width adjusts
                 let mut tabs = self.ivars().tabs.borrow_mut();
                 let idx = self.ivars().active_tab.get();
                 if let Some(tab) = tabs.get_mut(idx) {
                     let focused_id = tab.focused_pane;
-                    let full = self.drawable_viewport();
+                    let area_w = self.pane_area_width();
                     let min_w = self.min_split_width_px();
-                    let screen_w = full.width;
+                    let screen_w = area_w;
                     // Don't grow if focused pane is already at screen width
                     let pane_vp =
                         tab.viewport_for_pane(focused_id, self.panes_viewport_for_tab(tab));
@@ -1773,7 +1823,7 @@ impl KovaView {
                         tab.virtual_width_override = if new_vw > screen_w { new_vw } else { 0.0 };
                         self.enforce_max_pane_width(tab, screen_w, min_w);
                         tab.clamp_scroll(screen_w, min_w);
-                        self.scroll_to_reveal_pane(tab, focused_id, screen_w);
+                        self.scroll_to_reveal_pane(tab, focused_id);
                         self.set_resize_feedback("Right Edge", tab, screen_w, min_w);
                         drop(tabs);
                         self.resize_all_panes();
@@ -1860,13 +1910,13 @@ impl KovaView {
         let idx = self.ivars().active_tab.get();
         if let Some(tab) = tabs.get_mut(idx) {
             let focused_id = tab.focused_pane;
-            let full = self.drawable_viewport();
+            let area_w = self.pane_area_width();
             let min_w = self.min_split_width_px();
-            if tab.minimize_pane_adjust_virtual(focused_id, full.width, min_w) {
+            if tab.minimize_pane_adjust_virtual(focused_id, area_w, min_w) {
                 tab.mark_all_dirty();
-                tab.clamp_scroll(full.width, min_w);
+                tab.clamp_scroll(area_w, min_w);
                 let new_focus = tab.focused_pane;
-                self.scroll_to_reveal_pane(tab, new_focus, full.width);
+                self.scroll_to_reveal_pane(tab, new_focus);
                 drop(tabs);
                 self.resize_all_panes();
             }
@@ -1878,13 +1928,13 @@ impl KovaView {
         let mut tabs = self.ivars().tabs.borrow_mut();
         let idx = self.ivars().active_tab.get();
         if let Some(tab) = tabs.get_mut(idx) {
-            let full = self.drawable_viewport();
+            let area_w = self.pane_area_width();
             let min_w = self.min_split_width_px();
-            if tab.restore_last_minimized(full.width, min_w) {
+            if tab.restore_last_minimized(area_w, min_w) {
                 tab.mark_all_dirty();
-                tab.clamp_scroll(full.width, min_w);
+                tab.clamp_scroll(area_w, min_w);
                 let focused = tab.focused_pane;
-                self.scroll_to_reveal_pane(tab, focused, full.width);
+                self.scroll_to_reveal_pane(tab, focused);
                 drop(tabs);
                 self.resize_all_panes();
             }
@@ -1917,7 +1967,7 @@ impl KovaView {
                 t.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
             }
             // Auto-scroll to reveal the newly focused pane
-            self.scroll_to_reveal_pane(tab, neighbor_id, self.drawable_viewport().width);
+            self.scroll_to_reveal_pane(tab, neighbor_id);
         } else {
             // No neighbor in this direction → tab boundary guard
             let count = tabs.len();
@@ -1946,11 +1996,7 @@ impl KovaView {
                             NavDirection::Left | NavDirection::Up => new_tab.last_pane().id,
                         };
                         new_tab.focused_pane = target_id;
-                        self.scroll_to_reveal_pane(
-                            new_tab,
-                            target_id,
-                            self.drawable_viewport().width,
-                        );
+                        self.scroll_to_reveal_pane(new_tab, target_id);
                     }
                     return;
                 }
@@ -2016,7 +2062,7 @@ impl KovaView {
                         .store(true, std::sync::atomic::Ordering::Relaxed);
                 }
                 // Auto-scroll to reveal the focused pane in its new position
-                self.scroll_to_reveal_pane(tab, focused_id, self.drawable_viewport().width);
+                self.scroll_to_reveal_pane(tab, focused_id);
                 drop(tabs);
                 self.resize_all_panes();
             }

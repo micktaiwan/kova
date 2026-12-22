@@ -66,6 +66,7 @@ impl ClosedPane {
             geometry_scale: None,
             subjects: Vec::new(),
             subject_colors: Default::default(),
+            home: None,
         }
     }
 }

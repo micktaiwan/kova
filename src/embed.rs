@@ -1549,6 +1549,7 @@ impl IpcHost for LibHost {
                 has_bell,
                 has_completion,
                 has_running: command_running || s.fg_process().is_some(),
+                home: false,
             });
         }
     }
