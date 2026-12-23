@@ -221,6 +221,11 @@ fn main() {
         std::process::exit(kova::ui_cli(&args[2..]));
     }
 
+    // `kova link …`: reach another Mac's Kova (docs/link.md).
+    if args.get(1).map(String::as_str) == Some("link") {
+        std::process::exit(kova::link_cli(&args[2..]));
+    }
+
     // Informational flags must exit BEFORE any app machinery runs: launching
     // the full app here restores (and deletes) session.json and truncates the
     // PTY capture files of a concurrently running instance.
@@ -239,6 +244,7 @@ fn main() {
         println!();
         println!("  kova ask \"<question>\"  ask the user through the running Kova (kova ask --help)");
         println!("  kova ui show|update|card|wait|close   a native view in this pane (kova ui --help)");
+        println!("  kova link invite|join|list|run|ipc    another Mac, over a cable or Wi-Fi (kova link --help)");
         return;
     }
 
@@ -246,7 +252,7 @@ fn main() {
     // for an IPC CLI, and each call opened a second Kova window over the user's
     // work. Refuse any positional word instead of launching the app.
     if let Some(word) = stray_subcommand(&args) {
-        eprintln!("kova: '{}' is not a command. This binary is the Kova app; its only subcommands are `kova ask` and `kova ui`.", word);
+        eprintln!("kova: '{}' is not a command. This binary is the Kova app; its only subcommands are `kova ask`, `kova ui` and `kova link`.", word);
         eprintln!("Talk to a running Kova through its socket:");
         eprintln!("  printf '%s' '{{\"cmd\":\"list-panes\"}}' | nc -U \"$KOVA_SOCKET\"");
         eprintln!("$KOVA_SOCKET is only set inside a Kova pane; from anywhere else the socket is");

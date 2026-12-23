@@ -191,6 +191,9 @@ pub enum IpcCommand {
     /// a restart (colors, pane fade, focus outline). Font, keybindings and
     /// terminal geometry keep the values they were started with.
     ReloadConfig,
+    /// `kova link invite` or `join` changed the links: listen if they call for
+    /// it (`crate::link`). Answered on the connection thread.
+    LinkReload,
     /// Read the auto-pause settings (`crate::auto_pause`), or set either or
     /// both and save them to `config.toml`. Kova.app only.
     AutoPause { enabled: Option<bool>, hours: Option<f64> },
@@ -588,6 +591,10 @@ fn handle_connection(stream: std::os::unix::net::UnixStream, tx: mpsc::Sender<Ip
                 }
                 dispatch(&tx, IpcCommand::Ui(req))
             }
+            Ok(IpcCommand::LinkReload) => match crate::link::reload_app() {
+                Ok(data) => IpcResponse::Ok { data: Some(data) },
+                Err(message) => IpcResponse::Error { message },
+            },
             Ok(cmd) => dispatch(&tx, cmd),
             Err(msg) => IpcResponse::Error { message: msg },
         };
@@ -778,6 +785,7 @@ fn allowed_fields(cmd: &str) -> Option<&'static [&'static str]> {
         "set-anchor" => &["pane_id", "cwd", "session_id", "agent", "label"],
         "clear-anchors" => &[],
         "reload-config" => &[],
+        "link-reload" => &[],
         "auto-pause" => &["enabled", "hours"],
         "frame-stats" => &["reset"],
         "subscribe" => &["events"],
@@ -1308,6 +1316,7 @@ pub(crate) fn parse_command(line: &str) -> Result<IpcCommand, String> {
         }
         "clear-anchors" => Ok(IpcCommand::ClearAnchors),
         "reload-config" => Ok(IpcCommand::ReloadConfig),
+        "link-reload" => Ok(IpcCommand::LinkReload),
         "frame-stats" => match v.get("reset") {
             None | Some(serde_json::Value::Null) => Ok(IpcCommand::FrameStats { reset: false }),
             Some(serde_json::Value::Bool(b)) => Ok(IpcCommand::FrameStats { reset: *b }),

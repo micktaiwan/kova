@@ -107,6 +107,9 @@ define_class!(
             let ipc_rx = crate::ipc::start();
             *self.ivars().ipc_rx.borrow_mut() = Some(ipc_rx);
 
+            // Linked Macs reach that socket from the network, once the user linked one.
+            crate::link::start_app();
+
             // Agents' questions asked before a restart come back on the card,
             // and answers not yet delivered resume their delivery.
             self.ivars().asks.borrow_mut().restore();
@@ -944,6 +947,8 @@ fn handle_ipc_command_sync(
         IpcCommand::ReloadConfig => {
             handle_ipc_reload_config(windows)
         }
+        // Answered on the connection thread (`ipc::handle_connection`), never sent here.
+        IpcCommand::LinkReload => crate::ipc::IpcResponse::Error { message: "link-reload is not a window command".into() },
         IpcCommand::AutoPause { enabled, hours } => handle_ipc_auto_pause(enabled, hours),
         IpcCommand::FrameStats { reset } => crate::ipc::IpcResponse::Ok {
             data: Some(crate::renderer::frame_stats::snapshot(reset)),

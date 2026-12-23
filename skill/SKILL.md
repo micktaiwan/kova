@@ -602,6 +602,21 @@ There is no `kova ui list`: to find the views already open, read the `list-panes
   `docs/decision-cards-spec.md`; code: `src/ask.rs` (logic, delivery, client),
   `src/decision_card.rs` (card format, validation, markup, grants) and `src/ask_card.rs` (the card).
 
+## Another Mac — `kova link`
+
+The user's Macs can be linked to each other, over a cable or Wi-Fi. `kova link list` names them and
+says which are reachable; `kova link --help` has the rest, `docs/link.md` the details.
+
+```bash
+kova link run <mac> 'command'                   # input, outputs, exit code, as ssh; no terminal
+kova link ipc <mac> '{"cmd":"list-panes"}'      # that Mac's Kova socket
+rsync -a -e 'kova link run' <mac>:src/ dst/     # never user@<mac>
+```
+
+A link command failing by itself exits 255. Pane ids belong to the Mac they come from. What you may
+not do here without being asked (closing panes, typing in them, stopping processes) holds there too.
+Making an invite gives another machine full access to this one: only when the user asks for it.
+
 ## Traps and rules of conduct
 
 - `wait-for-completion` needs something that marks the end: shell integration emitting OSC 133 for

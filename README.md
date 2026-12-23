@@ -74,6 +74,12 @@ Full support for emoji and CJK characters with proper 2-column rendering.
 
 Each running Kova listens on a Unix socket (`/tmp/kova-{pid}.sock`) and accepts JSON commands: list panes, spawn splits, send keystrokes, capture pane content, wait for command completion. Inside any pane, `$KOVA_SOCKET` and `$KOVA_PANE_ID` let scripts self-identify. See [`docs/ipc.md`](docs/ipc.md) for the full protocol.
 
+### Linked Macs
+
+`kova link` reaches the Kova of another Mac over a cable or Wi-Fi: its socket, its shell, and its
+files through rsync. Encrypted, paired once with an invite, off until you use it
+([docs/link.md](docs/link.md)).
+
 ### Configuration
 
 TOML config at `~/.config/kova/config.toml`. All settings have sensible defaults — the file is entirely optional.

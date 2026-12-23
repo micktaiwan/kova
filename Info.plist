@@ -26,5 +26,11 @@
     <string>Kova needs microphone access so that terminal commands like ffmpeg, sox, or recording tools can capture audio.</string>
     <key>NSCameraUsageDescription</key>
     <string>Kova needs camera access so that apps launched from the terminal (e.g. an Electron app in dev mode) can use the webcam.</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Kova reaches the Macs you linked with "kova link", and terminal commands reach the machines of your network.</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_kova-link._tcp</string>
+    </array>
 </dict>
 </plist>

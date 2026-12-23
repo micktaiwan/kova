@@ -36,6 +36,7 @@ mod input;
 mod ipc;
 mod keybindings;
 mod launchers;
+mod link;
 mod notification;
 mod omp_session;
 mod pane;
@@ -55,6 +56,11 @@ mod window;
 /// `kova ui …` (see `ui_cli::USAGE`): returns the exit code.
 pub fn ui_cli(args: &[String]) -> i32 {
     ui_cli::run(args)
+}
+
+/// `kova link …` (see `link::cli::USAGE`): returns the exit code.
+pub fn link_cli(args: &[String]) -> i32 {
+    link::run_cli(args)
 }
 
 /// `kova ask …` (see `ask::USAGE`): returns the exit code.

@@ -702,6 +702,16 @@ Response: `{ "ok": true, "data": { "windows": 2, "needs_restart": ["font", "keys
 
 ---
 
+### `link-reload` — start listening for linked Macs
+
+```json
+{ "cmd": "link-reload" }
+```
+
+Sent by `kova link invite` and `kova link join` (`docs/link.md`). Kova starts listening if an invite
+or a linked Mac calls for it. Response: `{ "ok": true, "data": { "port": 47821 } }`, `port` being
+`null` when there is nobody to listen for.
+
 ### `auto-pause` — read or change the automatic pause of idle agents
 
 ```json
