@@ -8,7 +8,7 @@ account, no address to type. The code is in `src/link/`.
 On the first Mac:
 
 ```bash
-kova link invite            # prints the line to run on the other one
+kova link invite            # prints and copies the line to run on the other one
 ```
 
 On the second, within 15 minutes:

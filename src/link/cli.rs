@@ -10,7 +10,7 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::sync::Arc;
 
 pub const USAGE: &str = "\
-usage: kova link invite [--as NAME]           let another Mac link to this one; prints the line to run there
+usage: kova link invite [--as NAME]           let another Mac link to this one; prints and copies the line to run there
        kova link join <invite> [--as NAME] [--addr HOST[:PORT]]
        kova link list [--json]                the linked Macs, and how each is reached now
        kova link run <mac> <command…>         run a command there: input, outputs and exit code, as ssh
@@ -83,7 +83,12 @@ fn dispatch(sub: &str, args: &[String], store: &Store) -> Result<i32, String> {
                 return Err("invite takes no word; to name the other Mac: --as NAME".into());
             }
             let token = store.new_invite(f.get("--as").cloned())?;
-            println!("On the other Mac, within {} minutes:\n\n  kova link join {}\n", INVITE_TTL_SECS / 60, token);
+            let line = format!("kova link join {}", token);
+            println!("On the other Mac, within {} minutes:\n\n  {}\n", INVITE_TTL_SECS / 60, line);
+            // Too long to retype: a shared clipboard carries it to the other Mac.
+            if to_clipboard(&line) {
+                println!("Copied to the clipboard.");
+            }
             if let Err(e) = tell_app() {
                 eprintln!("The running Kova cannot take the call ({}). Run `kova link serve` here, or restart Kova.", e);
             }
@@ -176,6 +181,13 @@ fn list(store: &Store, as_json: bool) -> Result<i32, String> {
         }
     }
     Ok(0)
+}
+
+fn to_clipboard(text: &str) -> bool {
+    let child = std::process::Command::new("/usr/bin/pbcopy").stdin(std::process::Stdio::piped()).spawn();
+    let Ok(mut child) = child else { return false };
+    let written = child.stdin.take().is_some_and(|mut pipe| pipe.write_all(text.as_bytes()).is_ok());
+    child.wait().is_ok_and(|status| status.success()) && written
 }
 
 /// Have the running Kova start listening.
