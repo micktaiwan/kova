@@ -6,7 +6,7 @@ use super::store::{Peer, instance_name};
 use std::collections::HashSet;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 const SERVICE: &CStr = c"_kova-link._tcp";
@@ -21,6 +21,8 @@ const FIND_TIMEOUT: Duration = Duration::from_secs(4);
 /// After a first answer, how long the other network interfaces get to add theirs.
 const SETTLE: Duration = Duration::from_millis(300);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long a Mac that accepted the connection gets to answer the handshake.
+const GREET_TIMEOUT: Duration = Duration::from_secs(5);
 
 type ServiceRef = *mut c_void;
 type ResolveReply = extern "C" fn(ServiceRef, u32, u32, i32, *const c_char, *const c_char, u16, u16, *const u8, *mut c_void);
@@ -193,38 +195,64 @@ impl std::fmt::Display for Route {
 
 /// Open a connection to a Mac: every address is tried at once, and a cable
 /// wins over Wi-Fi when both answer.
-pub fn connect(peer: &Peer) -> Result<(TcpStream, Route), String> {
-    let addresses = addresses(peer)?;
+///
+/// `greet` runs on each connection, and only one that went through it counts:
+/// an address can accept a connection that then stays silent (the system
+/// answers, a filter holds the data), next to others that work.
+pub fn connect<T: Send + 'static>(
+    peer: &Peer,
+    greet: impl Fn(TcpStream) -> std::io::Result<T> + Send + Sync + 'static,
+) -> Result<(T, Route), String> {
+    race(&peer.name, addresses(peer)?, greet)
+}
+
+fn race<T: Send + 'static>(
+    name: &str,
+    addresses: Vec<SocketAddr>,
+    greet: impl Fn(TcpStream) -> std::io::Result<T> + Send + Sync + 'static,
+) -> Result<(T, Route), String> {
+    let greet = Arc::new(greet);
     let (tx, rx) = mpsc::channel();
     for a in addresses {
-        let tx = tx.clone();
+        let (tx, greet) = (tx.clone(), greet.clone());
         std::thread::spawn(move || {
-            let _ = tx.send(TcpStream::connect_timeout(&a, CONNECT_TIMEOUT).map(|s| {
+            let attempt = TcpStream::connect_timeout(&a, CONNECT_TIMEOUT).map_err(|e| (false, e)).and_then(|s| {
                 let route = route_of(&s, a);
-                (s, route)
-            }));
+                s.set_read_timeout(Some(GREET_TIMEOUT)).and_then(|_| greet(s)).map(|t| (t, route)).map_err(|e| (true, e))
+            });
+            let _ = tx.send(attempt);
         });
     }
     drop(tx);
-    let mut best: Option<(TcpStream, Route)> = None;
-    let mut last_error = None;
-    let mut deadline = Instant::now() + CONNECT_TIMEOUT + Duration::from_secs(1);
+    let mut best: Option<(T, Route)> = None;
+    // The failure that says most: past the connection rather than before, and
+    // a Mac that hung up rather than one that stayed silent.
+    let mut failure: Option<(u8, String)> = None;
+    let mut deadline = Instant::now() + CONNECT_TIMEOUT + GREET_TIMEOUT;
     while let Ok(result) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         match result {
-            Ok((s, route)) if !route.wifi => return Ok((s, route)),
+            Ok((t, route)) if !route.wifi => return Ok((t, route)),
             Ok(found) => {
                 if best.is_none() {
                     best = Some(found);
                     deadline = deadline.min(Instant::now() + SETTLE);
                 }
             }
-            Err(e) => last_error = Some(e),
+            Err((connected, e)) => {
+                use std::io::ErrorKind::{TimedOut, WouldBlock};
+                let silent = matches!(e.kind(), WouldBlock | TimedOut);
+                let (rank, why) = match (connected, silent) {
+                    (true, false) => (2, format!("'{}' does not recognize this Mac, or refused the invite ({})", name, e)),
+                    (true, true) => (1, format!("'{}' accepts the connection but says nothing: a firewall there, or its Kova is stopped", name)),
+                    (false, _) => (0, format!("'{}' was found but does not accept the connection: {} (a firewall there?)", name, e)),
+                };
+                if failure.as_ref().is_none_or(|(r, _)| rank > *r) {
+                    failure = Some((rank, why));
+                }
+            }
         }
     }
-    best.ok_or_else(|| {
-        let why = last_error.map(|e| e.to_string()).unwrap_or_else(|| "timed out".into());
-        format!("'{}' was found but does not accept the connection: {} (a firewall there?)", peer.name, why)
-    })
+    best.ok_or_else(|| failure.map(|(_, why)| why).unwrap_or_else(|| format!("'{}' did not answer", name)))
 }
 
 fn route_of(stream: &TcpStream, remote: SocketAddr) -> Route {
@@ -316,5 +344,38 @@ mod tests {
         assert_eq!(interface_with("::1".parse().unwrap()).as_deref(), Some("lo0"));
         assert!(!is_wifi("lo0"));
         assert_eq!(interface_with("203.0.113.9".parse().unwrap()), None);
+    }
+
+    #[test]
+    fn an_address_that_accepts_and_stays_silent_does_not_win() {
+        use std::io::{Read, Write};
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let good = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addresses = vec![silent.local_addr().unwrap(), good.local_addr().unwrap()];
+        std::thread::spawn(move || {
+            let (mut s, _) = good.accept().unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            s.write_all(b"hi").unwrap();
+        });
+        let greet = |mut s: TcpStream| {
+            let mut b = [0; 2];
+            s.read_exact(&mut b).map(|_| b)
+        };
+        let start = Instant::now();
+        let (got, route) = race("x", addresses.clone(), greet).unwrap();
+        assert_eq!((&got, route.remote), (b"hi", addresses[1]));
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_refusal_is_told_from_silence_and_from_a_closed_port() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let open = l.local_addr().unwrap();
+        let refused = |_: TcpStream| -> std::io::Result<()> { Err(std::io::ErrorKind::UnexpectedEof.into()) };
+        assert!(race("x", vec![open], refused).unwrap_err().contains("does not recognize"));
+        let silent = |_: TcpStream| -> std::io::Result<()> { Err(std::io::ErrorKind::WouldBlock.into()) };
+        assert!(race("x", vec![open], silent).unwrap_err().contains("says nothing"));
+        drop(l);
+        assert!(race("x", vec![open], refused).unwrap_err().contains("does not accept"));
     }
 }

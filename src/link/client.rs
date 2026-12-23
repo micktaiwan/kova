@@ -2,7 +2,7 @@
 
 use super::discovery::{self, Route};
 use super::server::{computer_name, pump};
-use super::store::{Peer, Store, decode_token};
+use super::store::{Identity, Key, Peer, Store, decode_token};
 use super::wire::{self, Receiver, Sender, kind};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
@@ -20,41 +20,44 @@ pub struct Call {
 
 /// Dial a linked Mac and say what is wanted.
 pub fn dial(store: &Store, peer: &Peer, request: &Value) -> Result<(Call, Route), String> {
-    let (stream, route) = discovery::connect(peer)?;
-    Ok((open(store, peer, stream, request)?, route))
+    let (me, key) = (store.identity()?, peer.key);
+    let ((tx, rx), route) = discovery::connect(peer, move |s| greet(s, &me, &key, None)).map_err(|e| {
+        if e.contains("does not recognize") { format!("{}: link them again with `kova link invite`", e) } else { e }
+    })?;
+    Ok((ask(tx, rx, request)?, route))
 }
 
-fn open(store: &Store, peer: &Peer, stream: TcpStream, request: &Value) -> Result<Call, String> {
-    let me = store.identity()?;
-    prepare(&stream)?;
-    let (mut tx, rx) = wire::call(stream, &me, &peer.key, None)
-        .map_err(|e| format!("'{}' does not recognize this Mac: link them again with `kova link invite` ({})", peer.name, e))?;
+fn greet(stream: TcpStream, me: &Identity, them: &Key, secret: Option<&Key>) -> std::io::Result<(Sender, Receiver)> {
+    stream.set_nodelay(true)?;
+    wire::call(stream, me, them, secret)
+}
+
+/// Only here does the other Mac learn what is wanted: the connections that
+/// lost the race never get this far.
+fn ask(mut tx: Sender, rx: Receiver, request: &Value) -> Result<Call, String> {
+    rx.set_timeout(Some(HELLO_TIMEOUT)).map_err(|e| e.to_string())?;
     tx.send_json(kind::REQUEST, request).map_err(|e| e.to_string())?;
     Ok(Call { tx, rx })
-}
-
-fn prepare(stream: &TcpStream) -> Result<(), String> {
-    stream.set_nodelay(true).and_then(|_| stream.set_read_timeout(Some(HELLO_TIMEOUT))).map_err(|e| e.to_string())
 }
 
 /// Use an invite: each Mac ends up knowing the other. Returns the name given
 /// to the other Mac here, and the one it gave to this Mac.
 pub fn join(store: &Store, token: &str, name: Option<&str>, addr: Option<String>) -> Result<(String, String), String> {
     let (key, secret) = decode_token(token)?;
-    if key == store.identity()?.public {
+    let me = store.identity()?;
+    if key == me.public {
         return Err("this invite was made on this Mac: use it on the other one".into());
     }
     let target = Peer { name: "the inviting Mac".into(), key, addr };
-    let (stream, _) = discovery::connect(&target)?;
-    pair(store, stream, target, &secret, name)
+    let (session, _) = discovery::connect(&target, move |s| greet(s, &me, &key, Some(&secret))).map_err(|e| {
+        if e.contains("does not recognize") { format!("{}: an invite is used once and lasts 15 minutes, make a new one", e) } else { e }
+    })?;
+    pair(store, session, target, name)
 }
 
-fn pair(store: &Store, stream: TcpStream, target: Peer, secret: &super::store::Key, name: Option<&str>) -> Result<(String, String), String> {
-    prepare(&stream)?;
-    let refused = "the invite was refused: it is used once and lasts 15 minutes, make a new one";
-    let (mut tx, mut rx) = wire::call(stream, &store.identity()?, &target.key, Some(secret)).map_err(|e| format!("{} ({})", refused, e))?;
-    tx.send_json(kind::REQUEST, &json!({ "op": "pair", "name": computer_name() })).map_err(|e| e.to_string())?;
-    let reply = reply(&mut rx)?;
+fn pair(store: &Store, (tx, rx): (Sender, Receiver), target: Peer, name: Option<&str>) -> Result<(String, String), String> {
+    let mut call = ask(tx, rx, &json!({ "op": "pair", "name": computer_name() }))?;
+    let reply = reply(&mut call.rx)?;
     let text = |k: &str| reply.get(k).and_then(Value::as_str).unwrap_or("mac").to_string();
     let theirs = store.add_peer(name.unwrap_or(&text("name")), target.key, target.addr)?;
     Ok((theirs, text("you")))
@@ -118,6 +121,16 @@ mod tests {
         TcpStream::connect(("::1", port)).unwrap()
     }
 
+    fn open(here: &Store, peer: &Peer, stream: TcpStream, request: &Value) -> Result<Call, String> {
+        let (tx, rx) = greet(stream, &here.identity()?, &peer.key, None).map_err(|e| e.to_string())?;
+        ask(tx, rx, request)
+    }
+
+    fn pair_over(here: &Store, stream: TcpStream, target: Peer, secret: &Key, name: Option<&str>) -> Result<(String, String), String> {
+        let session = greet(stream, &here.identity()?, &target.key, Some(secret)).map_err(|e| e.to_string())?;
+        pair(here, session, target, name)
+    }
+
     /// Two paired Macs, the first one listening.
     fn linked(socket: SocketPath) -> (Store, Store, Peer, Listening) {
         let (there, here) = (temp_store("there"), temp_store("here"));
@@ -125,7 +138,7 @@ mod tests {
         let l = local(&there, socket);
         let (key, secret) = decode_token(&token).unwrap();
         let target = Peer { name: "x".into(), key, addr: None };
-        let names = pair(&here, to(l.port), target, &secret, Some("old")).unwrap();
+        let names = pair_over(&here, to(l.port), target, &secret, Some("old")).unwrap();
         assert_eq!(names, ("old".into(), "laptop".into()));
         let peer = here.peer("old").unwrap();
         (there, here, peer, l)
@@ -205,11 +218,11 @@ mod tests {
 
         let stranger = temp_store("stranger");
         assert!(open(&stranger, &peer, to(l.port), &ping).is_err());
-        let used = pair(&stranger, to(l.port), peer.clone(), &[7; 32], None);
-        assert!(used.unwrap_err().contains("make a new one"));
+        let used = pair_over(&stranger, to(l.port), peer.clone(), &[7; 32], None);
+        assert!(used.is_err());
 
         there.new_invite(None).unwrap();
-        assert!(pair(&stranger, to(l.port), peer.clone(), &[7; 32], None).is_err());
+        assert!(pair_over(&stranger, to(l.port), peer.clone(), &[7; 32], None).is_err());
         assert_eq!(there.peers().unwrap().len(), 1);
 
         there.forget("laptop").unwrap();
