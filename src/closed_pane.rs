@@ -136,6 +136,7 @@ mod tests {
             ui_view: None,
             ui_pane: false,
             created_at: None,
+            waiting: false,
         }
     }
 

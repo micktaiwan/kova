@@ -133,6 +133,9 @@ pub struct SavedPane {
     /// When the pane was created (`Pane::created_at`), in Unix seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<u64>,
+    /// Its conversation was waiting for the user (`Pane::still_waits`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waiting: bool,
 }
 
 /// Uids already given out in this process: a session file holding the same
@@ -269,6 +272,7 @@ pub fn saved_pane(p: &Pane) -> SavedPane {
         ui_view: p.ui_view.borrow().clone(),
         ui_pane: p.ui_pane.get(),
         created_at: Some(p.created_at.get()),
+        waiting: p.is_awaiting() || p.still_waits(),
     }
 }
 
@@ -806,6 +810,7 @@ fn restore_sleep(pane: &Pane, sp: &SavedPane, at_launch: bool) {
     if agent_resume_line(sp).is_none() {
         return;
     }
+    pane.set_waited(sp.waiting);
     if let Some(pause) = sp.paused.as_ref() {
         pane.sleep_until_shown(session);
         pane.set_paused(pause.title.clone(), runs_on_launch(sp), pause.auto);
@@ -1322,7 +1327,30 @@ mod tests {
             ui_view: None,
             ui_pane: false,
             created_at: None,
+            waiting: false,
         }
+    }
+
+    #[test]
+    fn a_pane_that_waited_still_waits_after_a_relaunch_until_answered() {
+        let mut sp = pane("/p");
+        sp.agent_session = Some(SavedAgentSession {
+            agent: crate::agent_session::Agent::Claude,
+            id: "abc".into(),
+            config_dir: None,
+            via_launcher: false,
+        });
+        sp.waiting = true;
+        let sp: SavedPane = serde_json::from_str(&serde_json::to_string(&sp).unwrap()).unwrap();
+        let (p, _fd) = Pane::capture(10, 2);
+        restore_sleep(&p, &sp, true);
+        assert!(p.dormant_session().is_some());
+        assert!(p.still_waits());
+        assert!(!p.is_awaiting(), "Cmd+J keeps to the agents that run");
+        assert!(saved_pane(&p).waiting, "a second relaunch does not forget");
+        p.clear_awaiting();
+        assert!(!p.still_waits(), "answered");
+        assert!(!serde_json::to_string(&pane("/p")).unwrap().contains("waiting"));
     }
 
     #[test]

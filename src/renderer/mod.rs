@@ -2717,7 +2717,7 @@ impl Renderer {
                     }
                     let state_fg = match state {
                         Some(PaneState::Working) => [0.40, 0.80, 0.52, 1.0],
-                        Some(PaneState::Waiting) => UNREAD_FG,
+                        Some(state) if state.waits() => UNREAD_FG,
                         _ => faint,
                     };
                     let line1 = y + 0.5 * cell_h;
@@ -2730,7 +2730,7 @@ impl Renderer {
                         self.ctx.render_status_text(vertices, crate::home::CURRENT_MARK, 0.25 * cell_w, line1, max_x, soft, no_bg);
                     }
                     let name_fg = match state {
-                        Some(PaneState::Waiting) => bright,
+                        Some(state) if state.waits() => bright,
                         _ if here || (hovered && !column.on_cross) => bright,
                         Some(PaneState::Working) => [0.78, 0.78, 0.83, 1.0],
                         _ => soft,
@@ -2760,7 +2760,7 @@ impl Renderer {
                     if *section == Section::Waiting && *state == PaneState::Waiting {
                         continue;
                     }
-                    let word_fg = if *state == PaneState::Waiting { state_fg } else { faint };
+                    let word_fg = if state.waits() { state_fg } else { faint };
                     let words = if hovered && column.on_cross { Some("remove from the list") } else { state.words() };
                     if let Some(words) = words {
                         self.ctx.render_status_text(vertices, words, x, line2, max_x, word_fg, no_bg);

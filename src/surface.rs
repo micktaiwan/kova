@@ -294,6 +294,10 @@ pub struct Surface {
     /// whether the user has looked at it since. Never trusted blindly: see
     /// `is_awaiting` and `check_running`.
     pub awaiting: Cell<AwaitingFlag>,
+    /// The conversation was waiting for the user when it fell asleep (a
+    /// relaunch, an automatic pause), and nobody answered it since. Apart from
+    /// `awaiting`, which only speaks of an agent that runs.
+    waited: Cell<bool>,
     /// The coding-agent conversation running in this pane — Claude Code or
     /// Codex — with the id its `resume` takes and its conversation name.
     /// Refreshed on the same throttle as the foreground
@@ -481,6 +485,7 @@ impl Surface {
             paused: RefCell::new(None),
             open_timer,
             awaiting: Cell::new(AwaitingFlag::default()),
+            waited: Cell::new(false),
             agent_session: RefCell::new(None),
             last_claude_session: RefCell::new(None),
             fg_process: RefCell::new(None),
@@ -647,7 +652,7 @@ impl Surface {
     /// nothing; a separate sweep would double the ioctls.
     pub fn check_running(&self, refresh_fg: bool) -> RunningState {
         if !self.is_alive() {
-            self.clear_awaiting();
+            self.awaiting.set(AwaitingFlag::default());
             self.fg_process.replace(None);
             self.agent_session.replace(None);
             return RunningState { exited: true, ..RunningState::default() };
@@ -659,8 +664,9 @@ impl Surface {
             fg_running = self.refresh_fg_process();
             self.cached_cwd.replace(None);
             if !fg_running {
-                // Back to a bare shell prompt: whatever was waiting is gone.
-                self.clear_awaiting();
+                // Back to a bare shell prompt: whatever was waiting is gone,
+                // unless it sleeps here (`waited`).
+                self.awaiting.set(AwaitingFlag::default());
                 self.retract_live_program_status();
                 self.release_program_input_modes();
             }
@@ -822,6 +828,18 @@ impl Surface {
     /// Drop the waiting flag — the user engaged, or the session is gone.
     pub fn clear_awaiting(&self) {
         self.awaiting.set(AwaitingFlag::default());
+        self.waited.set(false);
+    }
+
+    /// The conversation in this pane, asleep or resumed since, was waiting for
+    /// the user when it fell asleep and still is.
+    pub fn still_waits(&self) -> bool {
+        self.waited.get() && !self.is_working() && (self.dormant.borrow().is_some() || self.agent_session.borrow().is_some())
+    }
+
+    /// A restore: the pane was saved waiting for the user.
+    pub fn set_waited(&self, waited: bool) {
+        self.waited.set(waited);
     }
 
     /// Record that the pane has been looked at while waiting (called by the
@@ -1117,7 +1135,10 @@ impl Surface {
             via_launcher,
         });
         self.set_paused((!title.is_empty()).then_some(title), runs, auto);
+        // A pane the user paused was put aside; one paused for its age was not.
+        let waits = auto && (self.is_awaiting() || self.waited.get());
         self.clear_awaiting();
+        self.waited.set(waits);
         Ok(())
     }
 

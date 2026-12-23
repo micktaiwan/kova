@@ -85,6 +85,7 @@ Each pane row takes two lines:
 | `waiting` | orange `●` | it waits for the user |
 | `idle` | gray `●` | neither |
 | `asleep` | hollow `○` | paused, or not resumed since a relaunch |
+| `asleep-waiting` | orange `○` | asleep, and it was waiting for the user when a relaunch or an automatic pause put it to sleep; ranked and lit like `waiting` until the user answers |
 | `closed` | `×` | no open pane holds this conversation |
 
 The pane the user is in sits on a lighter background. A small `▸` in the margin points at the topic the

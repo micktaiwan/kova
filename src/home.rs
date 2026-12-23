@@ -167,6 +167,8 @@ pub enum PaneState {
     Idle,
     /// Its conversation is paused, or not resumed since a relaunch.
     Asleep,
+    /// Asleep, and it was waiting for the user when it fell asleep.
+    AsleepWaiting,
     /// No open pane holds the conversation.
     Closed,
 }
@@ -178,6 +180,7 @@ impl PaneState {
         match self {
             Self::Working | Self::Idle => None,
             Self::Waiting | Self::Asleep => Some(self.name()),
+            Self::AsleepWaiting => Some("asleep, waits for you"),
             Self::Closed => Some("closed, click to reopen"),
         }
     }
@@ -187,9 +190,14 @@ impl PaneState {
     pub fn mark(self) -> &'static str {
         match self {
             Self::Working | Self::Waiting | Self::Idle => "\u{25CF}",
-            Self::Asleep => "\u{25CB}",
+            Self::Asleep | Self::AsleepWaiting => "\u{25CB}",
             Self::Closed => "\u{00D7}",
         }
+    }
+
+    /// It is the user's turn, whether its agent runs or not.
+    pub fn waits(self) -> bool {
+        matches!(self, Self::Waiting | Self::AsleepWaiting)
     }
 
     pub fn name(self) -> &'static str {
@@ -198,6 +206,7 @@ impl PaneState {
             Self::Waiting => "waiting",
             Self::Idle => "idle",
             Self::Asleep => "asleep",
+            Self::AsleepWaiting => "asleep-waiting",
             Self::Closed => "closed",
         }
     }
@@ -323,7 +332,7 @@ pub fn rows(topics: &[Topic], panes: &[PaneFacts], just_left: Option<PaneId>) ->
         }
     }
     // The ones that wait for the user on top, each group in the declared order.
-    topic_rows.sort_by_key(|row| !matches!(row, Row::Entry { state: Some(PaneState::Waiting), .. }));
+    topic_rows.sort_by_key(|row| !matches!(row, Row::Entry { state: Some(state), .. } if state.waits()));
     if !topic_rows.is_empty() {
         out.push(Row::Header(Section::Topics, topic_rows.len()));
         out.append(&mut topic_rows);
@@ -546,7 +555,7 @@ mod tests {
             pane(1, Some("s1"), PaneState::Working, None),
             pane(2, Some("s2"), PaneState::Waiting, None),
             pane(3, Some("s3"), PaneState::Idle, None),
-            pane(4, Some("s4"), PaneState::Waiting, Some(9)),
+            pane(4, Some("s4"), PaneState::AsleepWaiting, None),
         ];
         let topics = parse_topics(Some(&json!([
             {"label": "a", "session_id": "s1", "current": true},

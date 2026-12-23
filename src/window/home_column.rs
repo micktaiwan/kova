@@ -41,8 +41,8 @@ pub(super) fn state_of(pane: &Pane) -> PaneState {
     if pane.is_working() || pane.has_background_work() {
         PaneState::Working
     } else if pane.is_paused() || pane.dormant_session_id().is_some() {
-        PaneState::Asleep
-    } else if pane.is_awaiting() {
+        if pane.still_waits() { PaneState::AsleepWaiting } else { PaneState::Asleep }
+    } else if pane.is_awaiting() || pane.still_waits() {
         PaneState::Waiting
     } else {
         PaneState::Idle
