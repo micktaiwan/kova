@@ -46,6 +46,9 @@ pub enum IpcCommand {
         cmd: Option<String>,
         cwd: Option<String>,
         tab_id: Option<u32>,
+        /// Stands for the tab holding this pane: turned into `tab_id` before
+        /// the command runs.
+        pane_id: Option<u32>,
         /// Press Enter after `cmd` once the shell is ready.
         run: bool,
     },
@@ -749,7 +752,7 @@ fn dispatch(tx: &mpsc::Sender<IpcRequest>, cmd: IpcCommand) -> IpcResponse {
 /// `parse_pane_content_args` for the two pane-content commands).
 fn allowed_fields(cmd: &str) -> Option<&'static [&'static str]> {
     Some(match cmd {
-        "split" => &["direction", "command", "cwd", "tab_id", "run"],
+        "split" => &["direction", "command", "cwd", "tab_id", "pane_id", "run"],
         "list-panes" => &[],
         "close-pane" => &["pane_id"],
         "send-keys" => &["pane_id", "text"],
@@ -765,7 +768,7 @@ fn allowed_fields(cmd: &str) -> Option<&'static [&'static str]> {
         "set-tab-title" => &["pane_id", "title"],
         "set-tab-color" => &["pane_id", "color"],
         "get-pane-content" | "count-pane-content" => {
-            &["panes", "mode", "trim_trailing_blank_lines"]
+            &["panes", "pane_id", "mode", "trim_trailing_blank_lines"]
         }
         "wait-for-completion" => &["pane_id", "timeout_ms"],
         "list-tabs" => &[],
@@ -926,8 +929,7 @@ fn parse_ui(cmd: &str, v: &serde_json::Value) -> Result<IpcCommand, String> {
 }
 
 /// The hint is the point: a key the command does not take is refused either way, and a message
-/// that names the accepted fields spares the caller a trip to the docs. `pane_id` on
-/// `get-pane-content` (it takes `panes`) is the case that cost calls (2026-12-06).
+/// that names the accepted fields spares the caller a trip to the docs.
 fn unknown_field_error(key: &str, cmd: &str, allowed: &[&str]) -> String {
     if allowed.is_empty() {
         format!("unknown field \"{key}\" for command \"{cmd}\" (accepts no field besides \"cmd\")")
@@ -987,8 +989,15 @@ pub(crate) fn parse_command(line: &str) -> Result<IpcCommand, String> {
                 None => None,
                 Some(_) => Some(required_u32(&v, "tab_id")?),
             };
-            if tab_id.is_some() && direction == "vertical" {
-                return Err("with \"tab_id\" the pane is a new column: \"direction\" can only be horizontal".to_string());
+            let pane_id = match v.get("pane_id") {
+                None => None,
+                Some(_) => Some(required_u32(&v, "pane_id")?),
+            };
+            if tab_id.is_some() && pane_id.is_some() {
+                return Err("give \"tab_id\" or \"pane_id\", not both".to_string());
+            }
+            if (tab_id.is_some() || pane_id.is_some()) && direction == "vertical" {
+                return Err("with \"tab_id\" or \"pane_id\" the pane is a new column: \"direction\" can only be horizontal".to_string());
             }
             let run = match v.get("run") {
                 None => false,
@@ -1002,6 +1011,7 @@ pub(crate) fn parse_command(line: &str) -> Result<IpcCommand, String> {
                 cmd: cmd_str,
                 cwd,
                 tab_id,
+                pane_id,
                 run,
             })
         }
@@ -1585,7 +1595,12 @@ pub(crate) fn parse_command(line: &str) -> Result<IpcCommand, String> {
 /// - `mode`: `"visible"` (must be one of `visible|scrollback|all`).
 /// - `trim_trailing_blank_lines`: `true`.
 fn parse_pane_content_args(v: &serde_json::Value) -> Result<(PaneFilter, String, bool), String> {
+    // `pane_id` is what every other pane command takes: it means that one pane.
+    if v.get("pane_id").is_some() && v.get("panes").is_some() {
+        return Err("give \"panes\" or \"pane_id\", not both".to_string());
+    }
     let panes = match v.get("panes") {
+        None if v.get("pane_id").is_some() => PaneFilter::Ids(vec![required_u32(v, "pane_id")?]),
         None | Some(serde_json::Value::Null) => PaneFilter::All,
         Some(serde_json::Value::String(s)) if s == "all" => PaneFilter::All,
         Some(serde_json::Value::String(s)) => {
@@ -2102,17 +2117,6 @@ mod tests {
 
     #[test]
     fn rejects_unknown_field() {
-        // The motivating bug: get-pane-content silently ignored pane_id and
-        // defaulted panes to "all". It must now fail loudly.
-        assert_eq!(
-            err(r#"{"cmd":"get-pane-content","pane_id":232}"#),
-            "unknown field \"pane_id\" for command \"get-pane-content\" (accepts: panes, mode, trim_trailing_blank_lines)"
-        );
-        // count-pane-content shares the same allowed set.
-        assert_eq!(
-            err(r#"{"cmd":"count-pane-content","pane_id":1}"#),
-            "unknown field \"pane_id\" for command \"count-pane-content\" (accepts: panes, mode, trim_trailing_blank_lines)"
-        );
         // A typo on a normal command.
         assert_eq!(
             err(r#"{"cmd":"send-keys","pane_id":1,"text":"x","panes":"all"}"#),
@@ -2123,6 +2127,30 @@ mod tests {
             err(r#"{"cmd":"list-panes","pane_id":1}"#),
             "unknown field \"pane_id\" for command \"list-panes\" (accepts no field besides \"cmd\")"
         );
+    }
+
+    #[test]
+    fn pane_id_stands_for_one_pane() {
+        for cmd in ["get-pane-content", "count-pane-content"] {
+            let line = format!(r#"{{"cmd":"{cmd}","pane_id":232}}"#);
+            assert!(matches!(
+                parse_command(&line),
+                Ok(IpcCommand::GetPaneContent { panes: PaneFilter::Ids(ids), .. }
+                    | IpcCommand::CountPaneContent { panes: PaneFilter::Ids(ids), .. }) if ids == [232]
+            ));
+        }
+        assert!(matches!(
+            parse_command(r#"{"cmd":"split","pane_id":7}"#),
+            Ok(IpcCommand::Split { tab_id: None, pane_id: Some(7), .. })
+        ));
+        for refused in [
+            r#"{"cmd":"get-pane-content","pane_id":1,"panes":[1]}"#,
+            r#"{"cmd":"get-pane-content","pane_id":"1"}"#,
+            r#"{"cmd":"split","pane_id":7,"tab_id":4}"#,
+            r#"{"cmd":"split","pane_id":7,"direction":"vertical"}"#,
+        ] {
+            assert!(parse_command(refused).is_err(), "{refused}");
+        }
     }
 
     #[test]

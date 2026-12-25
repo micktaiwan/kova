@@ -69,8 +69,10 @@ command do something else.
 ```json
 { "cmd": "split", "direction": "horizontal" | "vertical",
   "command": "<optional shell cmd>", "cwd": "<optional absolute path>",
-  "tab_id": <optional int>, "run": <optional bool> }
+  "tab_id": <optional int>, "pane_id": <optional int>, "run": <optional bool> }
 ```
+
+- `pane_id` stands for the tab holding that pane: same behaviour as `tab_id` (which cannot be given with it). It opens a last column, not a neighbour of that pane.
 
 - `tab_id` opens the pane in that tab instead, in whichever window it is, as its last full-height column. Nothing the user sees or types into changes: the tab on screen, the keyboard focus and the focused pane of that tab all stay. This is how an agent starts work beside the panes of a subject while the user is elsewhere. `direction` can then only be `horizontal`, and the new pane is unfiled. The home tab is refused, and so is a tab still being restored at launch.
 - `direction` defaults to `horizontal`.
@@ -1144,6 +1146,7 @@ Response: `{ "ok": true }`.
 | Field | Default | Meaning |
 |---|---|---|
 | `panes` | `"all"` | which panes to dump (string `"all"`, integer array, or omitted) |
+| `pane_id` | | one pane, same as `"panes": [N]`; not with `panes` |
 | `mode` | `"visible"` | `visible` = current grid only; `scrollback` = scrollback only; `all` = scrollback + grid |
 | `trim_trailing_blank_lines` | `true` | drop fully-blank lines at the very end of each pane's output |
 

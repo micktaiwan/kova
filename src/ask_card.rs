@@ -53,6 +53,7 @@ use std::sync::Mutex;
 
 use crate::ask::Trigger;
 use crate::card_view::{activate, attributed, button_rows, cg_colors, ns, CodeEditor, FlippedView};
+use crate::card_edits::{carried_caption, CardEdits};
 use crate::decision_card::{Card as Doc, Style};
 
 /// One question as the card shows it.
@@ -401,10 +402,10 @@ struct Card {
     drafts: RefCell<HashMap<String, String>>,
     /// The editable `code` blocks of the card shown, by block index.
     editors: RefCell<Vec<(usize, CodeEditor)>>,
-    /// The user's text of each question's code blocks, for the card version it
-    /// was typed on: kept through redraws and browsing, dropped when the
-    /// question leaves the board or the asker sends a new version.
-    edits: RefCell<HashMap<String, (u32, HashMap<usize, String>)>>,
+    /// The user's text of each question's code blocks: kept through redraws,
+    /// browsing and a new version of the card, dropped when the question
+    /// leaves the board.
+    edits: RefCell<HashMap<String, CardEdits>>,
     /// The card shows a decision card (wide, scrolling blocks).
     rich: Cell<bool>,
     /// Questions already announced with a sound: browsing back to one is silent.
@@ -852,9 +853,20 @@ impl Card {
             }
             drafts.retain(|id, text| on_board.contains(&id.as_str()) && !text.is_empty());
         }
-        self.edits.borrow_mut().retain(|id, (version, _)| {
-            on_board.contains(&id.as_str()) && !(id == question.id && *version != question.card_version)
-        });
+        {
+            let mut edits = self.edits.borrow_mut();
+            edits.retain(|id, _| on_board.contains(&id.as_str()));
+            match question.card {
+                Some(doc) => {
+                    if let Some(e) = edits.get_mut(question.id) {
+                        e.carry_to(question.card_version, doc);
+                    }
+                }
+                None => {
+                    edits.remove(question.id);
+                }
+            }
+        }
         let announce = {
             let mut announced = self.announced.borrow_mut();
             announced.retain(|id| on_board.contains(&id.as_str()));
@@ -908,7 +920,7 @@ impl Card {
                 self.authorizes.setStringValue(&ns(&format!("Authorizes: {}", target)));
                 self.authorizes.setHidden(false);
             }
-            self.draw_blocks(mtm, question.id, doc, &tint);
+            self.draw_blocks(mtm, question.id, question.card_version, doc, &tint);
         }
         self.error.setStringValue(&ns(question.error.unwrap_or("")));
         self.error.setHidden(question.error.is_none());
@@ -982,7 +994,7 @@ impl Card {
     }
 
     /// The decision card's blocks, rebuilt.
-    fn draw_blocks(&self, mtm: MainThreadMarker, id: &str, doc: &Doc, tint: &NSColor) {
+    fn draw_blocks(&self, mtm: MainThreadMarker, id: &str, version: u32, doc: &Doc, tint: &NSColor) {
         for view in self.blocks.arrangedSubviews().iter() {
             view.removeFromSuperview();
         }
@@ -997,14 +1009,15 @@ impl Card {
         );
         let width = CARD_WIDTH - 2.0 * INSET - gutter - 4.0;
         let edits = self.edits.borrow();
-        let kept = edits.get(id).map(|(_, texts)| texts);
+        let kept = edits.get(id);
         for (index, block) in doc.blocks.iter().enumerate() {
             // A code block is what the asker will send: the user may change it,
             // and the answer carries his version (`crate::ask::final_blocks`).
             let view = match block {
                 crate::decision_card::Block::Code { text, label } => {
-                    let text = kept.and_then(|k| k.get(&index)).unwrap_or(text);
-                    let (view, editor) = crate::card_view::code_block(mtm, text, label.as_deref(), width, true);
+                    let (text, carried) = kept.and_then(|k| k.text(version, index)).unwrap_or((text, false));
+                    let caption = if carried { Some(carried_caption(label.as_deref())) } else { label.clone() };
+                    let (view, editor) = crate::card_view::code_block(mtm, text, caption.as_deref(), width, true);
                     if let Some(editor) = editor {
                         editor.view.setDelegate(Some(ProtocolObject::from_ref(&*self.target)));
                         editors.push((index, editor));
@@ -1027,16 +1040,14 @@ impl Card {
     /// question and version, and grow the edited box with its text.
     fn code_edited(&self, mtm: MainThreadMarker) {
         let Some((id, version)) = self.current.borrow().as_ref().map(|c| (c.id.clone(), c.card_version)) else { return };
-        let texts: HashMap<usize, String> = self
-            .editors
-            .borrow()
-            .iter()
-            .map(|(block, editor)| {
+        if let Some(doc) = self.shown.borrow().as_ref().and_then(|s| s.card.as_ref()) {
+            let mut edits = self.edits.borrow_mut();
+            let entry = edits.entry(id).or_default();
+            for (block, editor) in self.editors.borrow().iter() {
                 editor.height.setConstant(crate::card_view::text_height(&editor.view));
-                (*block, editor.view.string().to_string())
-            })
-            .collect();
-        self.edits.borrow_mut().insert(id, (version, texts));
+                entry.record(version, doc, *block, editor.view.string().to_string());
+            }
+        }
         self.place(mtm, true);
     }
 

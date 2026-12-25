@@ -97,11 +97,11 @@ printf '%s\n' '{"cmd":"list-panes"}' | nc -U "$KOVA_SOCKET"
 
 | Goal | Command |
 |---|---|
-| Split the focused pane | `{"cmd":"split","direction":"horizontal"}` (side by side, the default) or `"vertical"` (stacked) → `pane_id`. A `pane_id` is refused (`unknown field pane_id`): next to a given pane, `{"cmd":"focus-pane","pane_id":N}` first, then `split` (it steals the focus; `focus-pane` back afterwards) |
-| Open a pane in another tab, without showing it | `{"cmd":"split","tab_id":N,"cwd":"/abs/path","command":"…","run":true}` → `pane_id`, `tab_id`: last column of tab N, the user's screen and keyboard untouched. `run` presses Enter after `command`. `unknown field "tab_id"` = the running Kova is older than this: only its relaunch, by the user, brings it |
+| Split the focused pane | `{"cmd":"split","direction":"horizontal"}` (side by side, the default) or `"vertical"` (stacked) → `pane_id`. `pane_id` does not split that pane: it opens in its tab, see the next row. To split a given pane itself, `{"cmd":"focus-pane","pane_id":N}` first, then `split` (it steals the focus; `focus-pane` back afterwards) |
+| Open a pane in another tab, without showing it | `{"cmd":"split","tab_id":N,"cwd":"/abs/path","command":"…","run":true}` (or `"pane_id":P` instead of `tab_id`: the tab holding pane P, yours included; a running Kova that answers `unknown field` to it is older, use `tab_id` or `panes`) → `pane_id`, `tab_id`: last column of tab N, the user's screen and keyboard untouched. `run` presses Enter after `command`. `unknown field "tab_id"` = the running Kova is older than this: only its relaunch, by the user, brings it |
 | New tab | `{"cmd":"new-tab","cwd":"/abs/path","command":"…"}` → `tab_id`, `pane_id` (`command` is only **typed** at the prompt, without Enter, exactly like `split`: see the trap below) |
 | List panes / tabs | `{"cmd":"list-panes"}`, `{"cmd":"list-tabs"}` |
-| Read a pane's screen | `{"cmd":"get-pane-content","panes":[42],"mode":"visible"}` (the field is `panes`, a list or `"all"`, not `pane_id`; `mode` is `visible`, `scrollback` or `all`; the answer is `{"ok":true,"data":{"panes":[ … ]}}`, where `data` is an object keyed `panes`, not the list — see [Reading `get-pane-content`](#reading-get-pane-content); each entry is `{id, text, cursor, cols, rows}`, or `{id, error:"not found"}` when the pane closed meanwhile, so read `text` through `.get`) |
+| Read a pane's screen | `{"cmd":"get-pane-content","panes":[42],"mode":"visible"}` (`panes` is a list or `"all"`; `"pane_id":42` works for one pane; `mode` is `visible`, `scrollback` or `all`; the answer is `{"ok":true,"data":{"panes":[ … ]}}`, where `data` is an object keyed `panes`, not the list — see [Reading `get-pane-content`](#reading-get-pane-content); each entry is `{id, text, cursor, cols, rows}`, or `{id, error:"not found"}` when the pane closed meanwhile, so read `text` through `.get`) |
 | Size before reading | `{"cmd":"count-pane-content","panes":"all","mode":"all"}` (responses have no cap) |
 | Type into a pane | `{"cmd":"send-keys","pane_id":42,"text":"make\n"}` (end with `\n` or it is typed, not run) |
 | Wait for the command | `{"cmd":"wait-for-completion","pane_id":42,"timeout_ms":300000}` |
@@ -586,7 +586,8 @@ There is no `kova ui list`: to find the views already open, read the `list-panes
   file holding each block's final text (`blocks: [{block, label, file, sha256, edited}]`).
   **Whatever you send or act on next is that file, byte for byte, never your own copy**, even when
   it says `unchanged`; a grant (Post) authorizes the edited bytes, so your own file is refused by the
-  gate once the user changed a word. Replacing the card (`kova ui card`) drops the user's edits.
+  gate once the user changed a word. Replacing a card keeps a text the user is typing
+  and has not sent (matched by the `code` block's `label`: keep the label stable); once clicked, your new version shows its own text.
 - **After a click, update or remove that card** (`kova ui card …`): its buttons stay locked with a
   spinner until you do (10 minutes at most). Replace it with the outcome ("Posted ✓") rather than
   leaving it as it was. Do the send before replacing **or removing** (`--remove`) a card that

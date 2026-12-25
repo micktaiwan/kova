@@ -851,6 +851,10 @@ fn handle_ipc_command(
     windows: &RefCell<Vec<Retained<NSWindow>>>,
     config_cell: &OnceCell<Config>,
 ) -> Disposition {
+    let cmd = match resolve_split_pane(cmd, windows) {
+        Ok(cmd) => cmd,
+        Err(message) => return Disposition::Reply(crate::ipc::IpcResponse::Error { message }),
+    };
     // The home tab stays first, alone and open, whoever asks.
     let refusal = {
         let wins = windows.borrow();
@@ -870,6 +874,18 @@ fn handle_ipc_command(
     }
 }
 
+/// `split` with a `pane_id` opens in the tab holding that pane, like `tab_id`.
+fn resolve_split_pane(
+    mut cmd: crate::ipc::IpcCommand,
+    windows: &RefCell<Vec<Retained<NSWindow>>>,
+) -> Result<crate::ipc::IpcCommand, String> {
+    if let crate::ipc::IpcCommand::Split { tab_id, pane_id: Some(pane), .. } = &mut cmd {
+        let found = windows.borrow().iter().find_map(|w| kova_view(w)?.ipc_tab_of(*pane));
+        *tab_id = Some(found.ok_or_else(|| format!("pane {pane} not found"))?);
+    }
+    Ok(cmd)
+}
+
 /// Synchronous handler for the commands that are Kova.app's own: windows,
 /// tabs other than `list-tabs`/`close-tab`, layout, anchors, config.
 fn handle_ipc_command_sync(
@@ -883,7 +899,7 @@ fn handle_ipc_command_sync(
         IpcCommand::Split { cmd: command, cwd, tab_id: Some(tab_id), run, .. } => {
             handle_ipc_split_in_tab(windows, config_cell, tab_id, command, cwd, run)
         }
-        IpcCommand::Split { direction, cmd: command, cwd, tab_id: None, run } => {
+        IpcCommand::Split { direction, cmd: command, cwd, tab_id: None, run, .. } => {
             handle_ipc_split(windows, config_cell, &direction, command, cwd, run)
         }
         IpcCommand::NewTab { cwd, cmd } => {

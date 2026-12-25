@@ -16,6 +16,7 @@ mod appkit_input;
 mod ask;
 mod auto_pause;
 mod ask_card;
+mod card_edits;
 mod card_view;
 mod pane_ui;
 mod ui_board;

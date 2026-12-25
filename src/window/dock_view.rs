@@ -32,6 +32,7 @@ use objc2_foundation::{NSArray, NSEdgeInsets, NSNotification, NSObject, NSObject
 
 use super::KovaView;
 use crate::ask::Trigger;
+use crate::card_edits::{carried_caption, CardEdits};
 use crate::card_view::{activate, attributed, block_view, code_block, CodeEditor, FlippedView};
 use crate::decision_card::Style;
 use crate::pane::PaneId;
@@ -77,33 +78,51 @@ fn ui_error(view_id: &str) -> Option<(String, u32, String)> {
 }
 
 /// What the user typed in the `code` blocks of a card:
-/// (view id, card id) → (card version, block index → text). Kept apart from
-/// the drawn views, so a rebuild or a tab switch keeps the edits; a new
-/// version of the card (`kova ui card`, `kova ui update`) shows its own text.
-type Edits = HashMap<(String, String), (u32, HashMap<usize, String>)>;
+/// by (view id, card id). Kept apart from the drawn views, so a rebuild or a
+/// tab switch keeps the edits; so does a new version of the card (`kova ui
+/// card`, `kova ui update`), unless a click already sent them.
+type Edits = HashMap<(String, String), CardEdits>;
 static EDITS: Mutex<Option<Edits>> = Mutex::new(None);
 
-/// The user's text for block `block` of the card, if edited on `version`.
-fn edited_text(view_id: &str, card_id: &str, version: u32, block: usize) -> Option<String> {
+/// The user's text for block `block` of the card, and whether it was typed on
+/// an earlier version than `version`.
+fn edited_text(view_id: &str, card_id: &str, version: u32, block: usize) -> Option<(String, bool)> {
     let edits = EDITS.lock().ok()?;
-    let (v, texts) = edits.as_ref()?.get(&(view_id.to_string(), card_id.to_string()))?;
-    (*v == version).then(|| texts.get(&block).cloned()).flatten()
+    let (text, carried) = edits.as_ref()?.get(&(view_id.to_string(), card_id.to_string()))?.text(version, block)?;
+    Some((text.to_string(), carried))
+}
+
+/// A click delivered the edits of this card.
+pub fn mark_edits_sent(view_id: &str, card_id: &str) {
+    if let Ok(mut edits) = EDITS.lock() {
+        if let Some(e) = edits.as_mut().and_then(|m| m.get_mut(&(view_id.to_string(), card_id.to_string()))) {
+            e.mark_sent();
+        }
+    }
 }
 
 /// Every edit of a card: (card version, (block index, text)).
 fn card_edits(view_id: &str, card_id: &str) -> (u32, Vec<(usize, String)>) {
     let Ok(edits) = EDITS.lock() else { return (0, Vec::new()) };
     match edits.as_ref().and_then(|m| m.get(&(view_id.to_string(), card_id.to_string()))) {
-        Some((v, texts)) => (*v, texts.iter().map(|(b, t)| (*b, t.clone())).collect()),
+        Some(e) => (e.version(), e.texts()),
         None => (0, Vec::new()),
     }
 }
 
-/// Forget the edits of `view_id`'s cards that are gone or replaced.
+/// Forget the edits of `view`'s cards that are gone, and carry the others to
+/// the version now shown.
 fn prune_edits(view: &View) {
     if let Ok(mut edits) = EDITS.lock() {
         if let Some(m) = edits.as_mut() {
-            m.retain(|(v, c), (version, _)| *v != view.view_id || view.card(c).is_some_and(|s| s.version == *version));
+            m.retain(|(v, c), edits| {
+                if *v != view.view_id {
+                    return true;
+                }
+                let Some(slot) = view.card(c) else { return false };
+                edits.carry_to(slot.version, &slot.card);
+                true
+            });
         }
     }
 }
@@ -330,11 +349,11 @@ fn code_edited(controls: &Controls) {
     let m = edits.get_or_insert_with(HashMap::new);
     for (card, version, block, editor) in &controls.editors {
         editor.height.setConstant(crate::card_view::text_height(&editor.view));
-        let entry = m.entry((controls.view_id.clone(), card.clone())).or_insert_with(|| (*version, HashMap::new()));
-        if entry.0 != *version {
-            *entry = (*version, HashMap::new());
-        }
-        entry.1.insert(*block, editor.view.string().to_string());
+        let slot = controls.snapshot.as_ref().and_then(|v| v.card(card)).filter(|s| s.version == *version);
+        let Some(slot) = slot else { continue };
+        m.entry((controls.view_id.clone(), card.clone()))
+            .or_default()
+            .record(*version, &slot.card, *block, editor.view.string().to_string());
     }
 }
 
@@ -603,8 +622,10 @@ impl DockedView {
             // (not while the click waits), and the click carries his version.
             let view = match block {
                 crate::decision_card::Block::Code { text, label } => {
-                    let text = edited_text(view_id, &slot.id, slot.version, index).unwrap_or_else(|| text.clone());
-                    let (view, editor) = code_block(mtm, &text, label.as_deref(), body, !locked);
+                    let (text, carried) =
+                        edited_text(view_id, &slot.id, slot.version, index).unwrap_or_else(|| (text.clone(), false));
+                    let caption = if carried { Some(carried_caption(label.as_deref())) } else { label.clone() };
+                    let (view, editor) = code_block(mtm, &text, caption.as_deref(), body, !locked);
                     if let Some(editor) = editor {
                         editor.view.setDelegate(Some(objc2::runtime::ProtocolObject::from_ref(&*self.target)));
                         controls.editors.push((slot.id.clone(), slot.version, index, editor));

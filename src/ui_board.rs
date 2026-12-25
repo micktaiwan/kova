@@ -561,13 +561,20 @@ impl UiBoard {
     /// waiting. Called from the tick.
     pub fn drain_views(&mut self, host: &dyn UiHost) {
         for c in crate::window::dock_view::take_ui_clicks() {
-            // Edits made on another version of the card than the one now shown are dropped.
+            // The card changed under the click: never deliver the asker's text in
+            // place of the user's. The redraw carries his text to the new version.
             let current = host.find_view(&c.view_id).and_then(|(_, v)| v.card(&c.card_id).map(|s| s.version));
-            let edits: &[(usize, String)] = if current == Some(c.edits_version) { &c.edits } else { &[] };
-            if let Err(e) = self.click(host, &c.view_id, &c.card_id, &c.action, &c.text, edits, c.trigger) {
-                log::info!("ui {}: click on card {} refused: {}", c.view_id, c.card_id, e);
-                let version = host.find_view(&c.view_id).and_then(|(_, v)| v.card(&c.card_id).map(|s| s.version)).unwrap_or(0);
-                crate::window::dock_view::set_ui_error(&c.view_id, &c.card_id, version, &e);
+            let clicked = if edits_outdated(&c.edits, c.edits_version, current) {
+                Err("The card changed while you clicked: check it and click again".to_string())
+            } else {
+                self.click(host, &c.view_id, &c.card_id, &c.action, &c.text, &c.edits, c.trigger)
+            };
+            match clicked {
+                Ok(()) => crate::window::dock_view::mark_edits_sent(&c.view_id, &c.card_id),
+                Err(e) => {
+                    log::info!("ui {}: click on card {} refused: {}", c.view_id, c.card_id, e);
+                    crate::window::dock_view::set_ui_error(&c.view_id, &c.card_id, current.unwrap_or(0), &e);
+                }
             }
         }
         for view in crate::window::dock_view::take_ui_closes() {
@@ -597,9 +604,22 @@ impl UiBoard {
     }
 }
 
+/// Whether a click carries texts typed on another version than the one shown.
+fn edits_outdated(edits: &[(usize, String)], edits_version: u32, current: Option<u32>) -> bool {
+    !edits.is_empty() && current.is_some_and(|v| v != edits_version)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_click_never_drops_the_users_text_when_the_card_changed() {
+        let typed = [(0, "mine".to_string())];
+        assert!(edits_outdated(&typed, 1, Some(2)));
+        assert!(!edits_outdated(&typed, 2, Some(2)));
+        assert!(!edits_outdated(&[], 0, Some(2)), "nothing typed: the click goes through");
+    }
     use serde_json::json;
     use std::cell::RefCell;
 

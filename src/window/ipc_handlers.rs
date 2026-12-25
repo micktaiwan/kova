@@ -399,6 +399,11 @@ impl KovaView {
         Some(new_id)
     }
 
+    /// The tab holding `pane_id`, `None` when the pane is not in this window.
+    pub fn ipc_tab_of(&self, pane_id: PaneId) -> Option<TabId> {
+        self.ivars().tabs.borrow().iter().find(|t| t.contains(pane_id)).map(|t| t.id)
+    }
+
     /// IPC: `split` with a `tab_id`: a new pane, last column of that tab. The
     /// tab on screen, the keyboard and the focused pane of that tab stay as
     /// they are: an agent opens it while the user works elsewhere. `None` when

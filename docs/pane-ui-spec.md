@@ -173,8 +173,10 @@ writes the final text of each block, edited or not, to
 `"blocks": [{ "block", "label", "file", "sha256", "edited" }]` (absent for a card without `code`
 blocks). The typed line appends `[block <i> "<label>" edited by the user|unchanged: <file> sha256
 <hex>]` per block, as an ask answer does. **The agent sends that file, never its own copy.** Edits
-survive redraws, tab switches and `ui-update` calls that leave the card unchanged; a new version of
-the card (`kova ui card`, or a `ui-update` that changes it) shows its own text and drops them. A
+survive redraws, tab switches and a new version of the card (`kova ui card`, `ui-update`), as on an
+ask card (`docs/decision-cards-spec.md` § 4.2), unless a click already sent them: the new version is
+then the agent's reply and shows its own text. A click that meets a newer version than the one the
+user typed on is refused with a red line, never delivered with the agent's text. A
 remote `answer-ui` carries no edits: its blocks are the card's text. A file that cannot be written
 drops the click with a red line on the card.
 

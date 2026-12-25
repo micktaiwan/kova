@@ -124,7 +124,9 @@ and the answer carries one entry per block:
 The one-line answer (stdout, late delivery) appends
 `[block <i> "<label>" edited by the user|unchanged: <file> sha256 <hex>]` per block. The agent acts
 on that file, never on its own copy, so the user's version is always the one sent. Edits survive a
-redraw and browsing, and are dropped when the asker sends a new card version. `answer-ask` carries
+redraw, browsing and a new card version: a text the user changed goes to the `code` block with the
+same `label` (the same index too if several share it), captioned "your text, kept over the update",
+and is dropped only when no block has that label. `answer-ask` carries
 no edits: its blocks are the card's text. Answer folders are deleted after 7 days.
 
 Inline markup is parsed by a small hand-written, non-recursive parser (no markdown dependency):
